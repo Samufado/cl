@@ -1,7 +1,7 @@
 {
-  "versao": "2.1.4",
-  "arquivo": "versoes/CL-2.1.4.pyw",
-  "sha256": "a57902a1ab04a0d84217c16946e7f3c736d5e87706c23c40732e9fec3e62ddf2",
-  "novidades": "Limpar todas as DMs e/ou grupos de uma vez, com opção de manter ou apagar as fixadas",
+  "versao": "2.1.5",
+  "arquivo": "versoes/CL-2.1.5.pyw",
+  "sha256": "e8a0b151068a790c52dd601fe87d810dcfdec3a444196e172dc47b67645e9d76",
+  "novidades": "Fundo não pisca mais ao maximizar ou trocar de aba",
   "data": "2026-12-06"
 }

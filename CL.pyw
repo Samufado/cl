@@ -134,7 +134,7 @@ def yield_wait(seconds):
 
 # ---------- worker ----------
 # ---------- versão e atualização automática ----------
-APP_VERSION = "2.1.4"
+APP_VERSION = "2.1.5"
 # onde ficam as versões novas (repositório público no GitHub). Vazio = não procura atualização.
 UPDATE_BASE = "https://raw.githubusercontent.com/Samufado/cl/main/"
 
@@ -928,7 +928,8 @@ class StarField(tk.Canvas):
         self._glow_key = None
         self._glow_job = None
         self._glow_cache = {}    # (tamanho, cartões) -> imagem pronta: trocar de tela não regera
-        self._base_cache = None  # nebulosa sem os cartões, por tamanho
+        self._base_cache = {}    # nebulosa sem os cartões, por tamanho (guarda alguns: janela normal e cheia)
+        self._last_change = 0.0
         self.listeners = []      # widgets que redesenham quando o fundo muda
         self.meteor = None
         self.next_meteor = time.time() + self.rnd.uniform(4, 8)
@@ -956,7 +957,16 @@ class StarField(tk.Canvas):
         if key in self._glow_cache:
             self._show_glow(key)
             return
-        self._glow_job = self.after(10 if self.glow is None else 40, self._make_glow)
+        # mudança de uma vez só (maximizar, restaurar, trocar de tela): o fundo novo sai junto com o resto,
+        # sem mostrar nem um quadro com o fundo velho desalinhado. Arrastando a borda, chegam vários
+        # seguidos: aí espera a pessoa parar um instante para não travar o arrasto.
+        now = time.time()
+        single = now - self._last_change > 0.25
+        self._last_change = now
+        if self.glow is None or single:
+            self._make_glow()
+        else:
+            self._glow_job = self.after(40, self._make_glow)
 
     def _restack(self):
         self.tag_lower("glow")
@@ -988,8 +998,8 @@ class StarField(tk.Canvas):
     def _nebula(self, gw, gh):
         """Nebulosa em baixa resolução (só depende do tamanho, fica guardada)."""
         import math
-        if self._base_cache and self._base_cache[0] == (gw, gh):
-            return self._base_cache[1]
+        if (gw, gh) in self._base_cache:
+            return self._base_cache[(gw, gh)]
         br, bg_, bb = hex_rgb(BG)
         rows = [[(br, bg_, bb)] * gw for _ in range(gh)]
         for bx, by, brad, (cr, cg, cb) in self.BLOBS:
@@ -1003,7 +1013,10 @@ class StarField(tk.Canvas):
                 row = rows[y]
                 rows[y] = [(r + cr * k, g + cg * k, b + cb * k) if (k := gx[x] * ky) >= 0.002 else (r, g, b)
                            for x, (r, g, b) in enumerate(row)]
-        self._base_cache = ((gw, gh), rows)
+        rows = [bytes(int(c) for p in row for c in p) for row in rows]   # RGB pronto, 3 bytes por pixel
+        if len(self._base_cache) >= 4:
+            self._base_cache.clear()
+        self._base_cache[(gw, gh)] = rows
         return rows
 
     def _make_glow(self):
@@ -1013,7 +1026,7 @@ class StarField(tk.Canvas):
         key = (self.w, self.h, tuple(self.panels))
         st = self.GLOW_STEP
         gw, gh = w // st + 1, h // st + 1
-        px = [list(r) for r in self._nebula(gw, gh)]
+        px = list(self._nebula(gw, gh))   # só as linhas que os cartões tocam viram cópia editável
         # vidro: mistura a cor do vidro por cima do que está atrás, com borda suave
         gr, gg, gb = hex_rgb(GLASS)
         A = GLASS_ALPHA
@@ -1024,6 +1037,8 @@ class StarField(tk.Canvas):
             for y in range(max(0, int(y1) - 1), min(gh, int(y2) + 2)):
                 qy = abs(y + 0.5 - cy) - hy
                 row = px[y]
+                if not isinstance(row, bytearray):
+                    row = px[y] = bytearray(row)
                 for x in xs:
                     qx = abs(x + 0.5 - cx) - hx
                     if qx <= 0 and qy <= 0:      # miolo do cartão: cobertura total, sem conta de borda
@@ -1034,13 +1049,12 @@ class StarField(tk.Canvas):
                         if cov <= 0:
                             continue
                         a = A * (cov if cov < 1 else 1)
-                    r, g, b = row[x]
-                    row[x] = (r + (gr - r) * a, g + (gg - g) * a, b + (gb - b) * a)
-        hx2 = ["%02x" % i for i in range(256)]
-        data = " ".join("{" + " ".join("#" + hx2[int(r)] + hx2[int(g)] + hx2[int(b)] for r, g, b in row) + "}"
-                        for row in px)
-        img = tk.PhotoImage(width=gw, height=gh)
-        img.put(data)
+                    i = 3 * x
+                    r, g, b = row[i], row[i + 1], row[i + 2]
+                    row[i], row[i + 1], row[i + 2] = (int(r + (gr - r) * a), int(g + (gg - g) * a),
+                                                      int(b + (gb - b) * a))
+        # imagem PPM binária: o Tk carrega bem mais rápido do que a lista de cores em texto
+        img = tk.PhotoImage(data=b"P6 %d %d 255\n" % (gw, gh) + b"".join(px), format="PPM")
         if len(self._glow_cache) > 8:
             self._glow_cache.clear()
         self._glow_cache[key] = img.zoom(st)
