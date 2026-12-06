@@ -1,6 +1,6 @@
 {
-  "versao": "2.1.0",
-  "sha256": "89d0488dd063d63a612090cfeea36405007cd8cea1c9d0bb7b2629cfd1b9c957",
-  "novidades": "Primeira versão com atualização automática",
+  "versao": "2.1.1",
+  "sha256": "16fbf82423826452bababf6035f06ebac8c81fb53cc2706aec8e373e8cf42d86",
+  "novidades": "Barra de título escura no Windows 10",
   "data": "2026-12-06"
 }

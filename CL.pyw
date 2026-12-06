@@ -134,7 +134,7 @@ def yield_wait(seconds):
 
 # ---------- worker ----------
 # ---------- versão e atualização automática ----------
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.1.1"
 # onde ficam as versões novas (repositório público no GitHub). Vazio = não procura atualização.
 UPDATE_BASE = "https://raw.githubusercontent.com/Samufado/cl/main/"
 
@@ -941,24 +941,38 @@ class StarField(tk.Canvas):
             self.itemconfig(lid, fill=mix(BG, col, fade), state="normal")
 
 
-def style_titlebar(win):
-    """Windows 11: pinta a barra de título nativa com as cores do app."""
+def style_titlebar(win, repaint=False):
+    """Barra de título escura. Windows 11: pinta com as cores do app. Windows 10: só dá pra ligar o
+    modo escuro, e ele só aparece depois que o Windows redesenha a moldura (repaint=True)."""
     try:
         import ctypes
-        hwnd = ctypes.windll.user32.GetParent(win.winfo_id())
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetParent(win.winfo_id()) or win.winfo_id()
+        dwmapi = ctypes.windll.dwmapi
+        dwmapi.DwmSetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
 
         def dwm(attr, value):
             v = ctypes.c_int(value)
-            ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(v), ctypes.sizeof(v))
+            return dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(v), ctypes.sizeof(v)) == 0
 
         def colorref(c):
             r, g, b = hex_rgb(c)
             return r | (g << 8) | (b << 16)
 
-        dwm(20, 1)                  # modo escuro (Windows 10/11)
-        dwm(35, colorref(BG))       # cor da barra
-        dwm(36, colorref(MUTED))    # cor do texto do título
-        dwm(34, colorref(LINE))     # cor da borda da janela
+        if not dwm(20, 1):          # modo escuro (Windows 10 2004+ e 11)
+            dwm(19, 1)              # o mesmo, no Windows 10 mais antigo (1809–1909)
+        dwm(35, colorref(BG))       # cor da barra (só Windows 11)
+        dwm(36, colorref(MUTED))    # cor do texto do título (só Windows 11)
+        dwm(34, colorref(LINE))     # cor da borda da janela (só Windows 11)
+        if repaint and sys.getwindowsversion().build < 22000:
+            # Windows 10: força o redesenho da moldura, senão a barra continua branca
+            flags = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020   # NOSIZE|NOMOVE|NOZORDER|NOACTIVATE|FRAMECHANGED
+            user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, flags)
+            w, h = win.winfo_width(), win.winfo_height()
+            win.geometry(f"{w + 1}x{h}")
+            win.update_idletasks()
+            win.geometry(f"{w}x{h}")
     except Exception:
         pass
 
@@ -1176,6 +1190,7 @@ class App(tk.Tk):
         self.configure(bg=BG)
         self.update_idletasks()
         style_titlebar(self)
+        self.after(150, lambda: style_titlebar(self, repaint=True))   # de novo já com a janela na tela
         self.events = queue.Queue()
         self.worker = None
         self.phase = "idle"        # idle → procurando → confirmar → apagando ⇄ pausado → idle
