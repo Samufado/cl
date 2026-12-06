@@ -134,7 +134,7 @@ def yield_wait(seconds):
 
 # ---------- worker ----------
 # ---------- versão e atualização automática ----------
-APP_VERSION = "2.1.2"
+APP_VERSION = "2.1.3"
 # onde ficam as versões novas (repositório público no GitHub). Vazio = não procura atualização.
 UPDATE_BASE = "https://raw.githubusercontent.com/Samufado/cl/main/"
 
@@ -164,7 +164,8 @@ def install_update():
     skip = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pular_versao.txt")
     if os.path.exists(skip) and open(skip, encoding="utf-8").read().strip() == info["sha256"]:
         return None                                 # essa versão já deu erro aqui antes
-    data = _fetch(UPDATE_BASE + "CL.pyw", timeout=20)
+    # cada versão tem um arquivo com nome próprio: nunca vem do cache uma versão misturada com outra
+    data = _fetch(UPDATE_BASE + info.get("arquivo", "CL.pyw"), timeout=20)
     if hashlib.sha256(data).hexdigest() != info["sha256"]:
         raise ValueError("o arquivo baixado veio diferente do esperado")
     compile(data, "CL.pyw", "exec")              # não instala código quebrado
@@ -820,7 +821,7 @@ class StarField(tk.Canvas):
         if key in self._glow_cache:
             self._show_glow(key)
             return
-        self._glow_job = self.after(10 if self.glow is None else 120, self._make_glow)
+        self._glow_job = self.after(10 if self.glow is None else 40, self._make_glow)
 
     def _restack(self):
         self.tag_lower("glow")
@@ -846,8 +847,11 @@ class StarField(tk.Canvas):
         return False
 
     # --- fundo: nebulosa + vidro, gerado em meia resolução e ampliado 2x ---
+    # o fundo é um degradê bem suave: calcular 1 a cada 4 pixels e ampliar fica igual e é ~4x mais rápido
+    GLOW_STEP = 4
+
     def _nebula(self, gw, gh):
-        """Nebulosa em meia resolução (só depende do tamanho, fica guardada)."""
+        """Nebulosa em baixa resolução (só depende do tamanho, fica guardada)."""
         import math
         if self._base_cache and self._base_cache[0] == (gw, gh):
             return self._base_cache[1]
@@ -872,13 +876,14 @@ class StarField(tk.Canvas):
         self._glow_job = None
         w, h = max(2, self.w), max(2, self.h)
         key = (self.w, self.h, tuple(self.panels))
-        gw, gh = w // 2 + 1, h // 2 + 1
+        st = self.GLOW_STEP
+        gw, gh = w // st + 1, h // st + 1
         px = [list(r) for r in self._nebula(gw, gh)]
         # vidro: mistura a cor do vidro por cima do que está atrás, com borda suave
         gr, gg, gb = hex_rgb(GLASS)
         A = GLASS_ALPHA
         for x1, y1, x2, y2, rad in self.panels:
-            x1, y1, x2, y2, rad = x1 / 2, y1 / 2, x2 / 2, y2 / 2, rad / 2
+            x1, y1, x2, y2, rad = x1 / st, y1 / st, x2 / st, y2 / st, rad / st
             cx, cy, hx, hy = (x1 + x2) / 2, (y1 + y2) / 2, (x2 - x1) / 2 - rad, (y2 - y1) / 2 - rad
             xs = range(max(0, int(x1) - 1), min(gw, int(x2) + 2))
             for y in range(max(0, int(y1) - 1), min(gh, int(y2) + 2)):
@@ -903,7 +908,7 @@ class StarField(tk.Canvas):
         img.put(data)
         if len(self._glow_cache) > 8:
             self._glow_cache.clear()
-        self._glow_cache[key] = img.zoom(2)
+        self._glow_cache[key] = img.zoom(st)
         self._show_glow(key)
 
     def _show_glow(self, key):

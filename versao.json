@@ -1,6 +1,7 @@
 {
-  "versao": "2.1.2",
-  "sha256": "b902ec9d52ccb5eccc65ebbd63f0b580256788b86b5d6375e419b43b8ba8f98c",
-  "novidades": "Apaga também as mensagens bem recentes e as mandadas durante a limpeza; procura atualização a cada 10 min",
+  "versao": "2.1.3",
+  "arquivo": "versoes/CL-2.1.3.pyw",
+  "sha256": "0f92356fbc94961c8e2fd286bc55abf4917cef891ced6f2f153e1e844d68d587",
+  "novidades": "Fundo se ajusta bem mais rápido ao mudar o tamanho da janela",
   "data": "2026-12-06"
 }
