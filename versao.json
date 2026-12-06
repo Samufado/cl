@@ -1,6 +1,6 @@
 {
-  "versao": "2.1.1",
-  "sha256": "16fbf82423826452bababf6035f06ebac8c81fb53cc2706aec8e373e8cf42d86",
-  "novidades": "Barra de título escura no Windows 10",
+  "versao": "2.1.2",
+  "sha256": "b902ec9d52ccb5eccc65ebbd63f0b580256788b86b5d6375e419b43b8ba8f98c",
+  "novidades": "Apaga também as mensagens bem recentes e as mandadas durante a limpeza; procura atualização a cada 10 min",
   "data": "2026-12-06"
 }

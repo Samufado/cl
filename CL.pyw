@@ -134,7 +134,7 @@ def yield_wait(seconds):
 
 # ---------- worker ----------
 # ---------- versão e atualização automática ----------
-APP_VERSION = "2.1.1"
+APP_VERSION = "2.1.2"
 # onde ficam as versões novas (repositório público no GitHub). Vazio = não procura atualização.
 UPDATE_BASE = "https://raw.githubusercontent.com/Samufado/cl/main/"
 
@@ -364,21 +364,61 @@ class Worker(threading.Thread):
         hits.sort(key=lambda m: int(m["id"]), reverse=reverse)
         return hits
 
+    RECENT_PAGES = 3   # lê direto do canal até 300 mensagens mais novas
+
+    def _recent_mine(self, newer_than=None, pages=RECENT_PAGES):
+        """As suas mensagens mais novas, lidas direto da conversa (não dependem da busca).
+        Para ao chegar em newer_than (id), na data limite ou depois de `pages` páginas."""
+        found, before = [], None
+        for _ in range(pages):
+            q = f"/channels/{self.channel_id}/messages?limit=100" + (f"&before={before}" if before else "")
+            try:
+                batch = request("GET", q, self.token)
+            except Exception:   # sem permissão pra ler o histórico etc.: segue só com a busca
+                break
+            if not batch:
+                break
+            for m in batch:
+                if newer_than and int(m["id"]) <= int(newer_than):
+                    return found
+                if self.until_ms and snowflake_ms(m["id"]) < self.until_ms:
+                    return found
+                if m.get("author", {}).get("id") == self.me_id and m.get("type", 0) in DELETABLE_TYPES:
+                    found.append(m)
+            before = batch[-1]["id"]
+        return found
+
+    def _delete_list(self, msgs):
+        for m in msgs:
+            if self._done():
+                return
+            self._delete_msg(m)
+
     def _run_search(self):
         self.emit("log", text="Procurando suas mensagens…", color=MUTED)
         try:
             res = self._search(None)
         except DiscordError as e:
             raise SearchUnavailable(str(e))
-        total = int(res.get("total_results") or 0)
+        indexed = int(res.get("total_results") or 0)
+        hits = self._hits(res)
+        # o que você mandou há pouco e a busca ainda não indexou
+        fresh = self._recent_mine(newer_than=hits[0]["id"] if hits else None)
+        total = indexed + len(fresh)
         target = min(total, self.limit) if self.limit else total
         self.emit("total", total=target)
         if total == 0:
             return
-        hits = self._hits(res)
-        newest = snowflake_ms(hits[0]["id"]) if hits else None
+        if fresh:
+            self.emit("log", text=f"{len(fresh)} mensagens recentes ainda não apareciam na busca, entraram na conta.",
+                      color=MUTED)
+        top = fresh[0] if fresh else (hits[0] if hits else None)
+        self.newest_seen = top["id"] if top else None
+        newest = snowflake_ms(top["id"]) if top else None
         oldest = None
-        if not self.limit or self.limit >= total:
+        if indexed == 0:
+            oldest = snowflake_ms(fresh[-1]["id"])
+        elif not self.limit or self.limit >= total:
             try:  # a mais antiga: mesma busca, ordem invertida
                 asc = self._hits(self._search(None, order="asc"), reverse=False)
                 oldest = snowflake_ms(asc[0]["id"]) if asc else None
@@ -388,7 +428,8 @@ class Worker(threading.Thread):
         if not self._wait_confirm():
             return
         self.emit("log", text=f"Confirmado. Apagando {target} mensagens…", color=TEXT)
-        while not self._done():
+        self._delete_list(fresh)
+        while not self._done() and indexed:
             hits = self._hits(res)
             if not hits:
                 break
@@ -398,6 +439,22 @@ class Worker(threading.Thread):
                 self._delete_msg(m)
             # próxima página: tudo que for mais antigo que a última vista
             res = self._search(hits[-1]["id"])
+        self._sweep_live()
+
+    def _sweep_live(self):
+        """Ao vivo: apaga também o que você mandou enquanto o CL rodava (até 5 rodadas)."""
+        for _ in range(5):
+            if self._done() or not self.newest_seen:
+                return
+            late = self._recent_mine(newer_than=self.newest_seen, pages=2)
+            if not late:
+                return
+            self.newest_seen = late[0]["id"]
+            self.emit("log", text=f"Você mandou {len(late)} mensagens enquanto o CL rodava, apagando também.",
+                      color=MUTED)
+            self.emit("total", total=(self.deleted + len(late)) if not self.limit
+                      else min(self.limit, self.deleted + len(late)), live=True)
+            self._delete_list(late)
 
     # --- plano B: lê o canal inteiro (lento em canal grande) ---
     def _run_scan(self):
@@ -1213,8 +1270,10 @@ class App(tk.Tk):
         self._build()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(100, self._poll)
+        self.update_pending = None    # versão nova já instalada, esperando a hora de reabrir
+        self._update_warned = False
         if can_self_update():
-            threading.Thread(target=self._check_update, daemon=True).start()
+            self._update_tick()
         self.after(33, self._animate)
 
         if os.path.exists(CONSENT_FILE):
@@ -2178,6 +2237,10 @@ class App(tk.Tk):
 
     def finish(self, text, color, kind):
         self._set_phase("idle")
+        if self.update_pending:
+            self.after(300, lambda: self.write(
+                f"Reabrindo em 10 s na versão {self.update_pending['versao']}…", GREEN))
+            self.after(10000, self._restart)
         label = {"ok": "Concluído", "vazio": "Nada pra apagar", "parado": "Parado", "cancelado": "Cancelado"}
         self.set_status(label.get(kind, "Erro"), YELLOW if kind in ("parado", "cancelado") else color)
         n = self.run["deleted"] if self.run else 0
@@ -2207,27 +2270,48 @@ class App(tk.Tk):
             self._render_history()
 
     # ---------- atualização ----------
+    UPDATE_EVERY_MS = 10 * 60 * 1000   # com o app aberto, procura de novo a cada 10 minutos
+
+    def _update_tick(self):
+        if self.update_pending:
+            if self._can_restart():
+                self._restart()
+        else:
+            threading.Thread(target=self._check_update, daemon=True).start()
+        self.after(self.UPDATE_EVERY_MS, self._update_tick)
+
     def _check_update(self):
         try:
             info = install_update()
         except Exception as e:
-            self.events.put(("log", {"text": f"Não deu pra procurar atualização ({e}).", "color": FAINT}))
+            if not self._update_warned:      # sem internet: avisa uma vez só
+                self._update_warned = True
+                self.events.put(("log", {"text": f"Não deu pra procurar atualização ({e}).", "color": FAINT}))
             return
         if info:
             self.events.put(("updated", info))
 
+    def _can_restart(self):
+        """Só reabre parado: nunca no meio de uma limpeza nem com o token digitado pela metade."""
+        if self.phase != "idle":
+            return False
+        if self.screen == "login" and self.lg_token.get().strip():
+            return False
+        return True
+
     def _updated(self, info):
         v = info["versao"]
         news = info.get("novidades") or ""
+        self.update_pending = info
         self.write(f"CL atualizado para a versão {v}." + (f" Novidades: {news}" if news else ""), GREEN)
-        if self.phase == "idle":
+        if self._can_restart():
             self.set_status(f"Atualizando para {v}…", GREEN)
             self.after(1800, self._restart)
         else:
-            self.write("A versão nova abre quando você fechar e abrir o CL de novo.", MUTED)
+            self.write("O CL reabre na versão nova assim que a limpeza terminar.", MUTED)
 
     def _restart(self):
-        if self.phase != "idle":
+        if not self._can_restart():
             return
         try:
             subprocess.Popen([sys.executable], cwd=os.path.dirname(sys.executable), close_fds=True)
@@ -2254,7 +2338,9 @@ class App(tk.Tk):
                         self.run["name"] = d["name"]
                     self.run["kind"] = d["ctype"]
                 elif kind == "total":
-                    self.total = d["total"] or 0
+                    self.total = max(d["total"] or 0, self.total) if d.get("live") else (d["total"] or 0)
+                    if d.get("live") and self.phase in ("apagando", "pausado"):
+                        self.counter.config(text=f"de {self.total} apagadas")
                 elif kind == "preview":
                     self._preview(d)
                 elif kind == "break":
