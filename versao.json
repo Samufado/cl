@@ -1,7 +1,7 @@
 {
-  "versao": "2.1.3",
-  "arquivo": "versoes/CL-2.1.3.pyw",
-  "sha256": "0f92356fbc94961c8e2fd286bc55abf4917cef891ced6f2f153e1e844d68d587",
-  "novidades": "Fundo se ajusta bem mais rápido ao mudar o tamanho da janela",
+  "versao": "2.1.4",
+  "arquivo": "versoes/CL-2.1.4.pyw",
+  "sha256": "a57902a1ab04a0d84217c16946e7f3c736d5e87706c23c40732e9fec3e62ddf2",
+  "novidades": "Limpar todas as DMs e/ou grupos de uma vez, com opção de manter ou apagar as fixadas",
   "data": "2026-12-06"
 }
