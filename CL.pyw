@@ -134,7 +134,7 @@ def yield_wait(seconds):
 
 # ---------- worker ----------
 # ---------- versão e atualização automática ----------
-APP_VERSION = "2.1.5"
+APP_VERSION = "2.1.6"
 # onde ficam as versões novas (repositório público no GitHub). Vazio = não procura atualização.
 UPDATE_BASE = "https://raw.githubusercontent.com/Samufado/cl/main/"
 
@@ -185,6 +185,105 @@ PROTECTED_TEXT = "Essa conversa é protegida: o CL não apaga mensagens nela."
 
 def is_protected(channel):
     return any(str(r.get("id")) in PROTECTED_USERS for r in channel.get("recipients") or [])
+
+
+# ---------- DMs fixadas ----------
+CHANNEL_FLAG_PINNED = 1 << 1
+
+
+def _pb_numbers(buf, out, depth=0):
+    """Lê um protobuf cru e junta todos os números de 64 bits que aparecem (IDs ficam assim).
+    Não precisa conhecer o formato: as configurações do Discord mudam de lugar com o tempo."""
+    i, n = 0, len(buf)
+
+    def varint():
+        nonlocal i
+        v = s = 0
+        while True:
+            b = buf[i]
+            i += 1
+            v |= (b & 0x7F) << s
+            s += 7
+            if b < 0x80:
+                return v
+            if s > 70:
+                raise ValueError
+
+    while i < n:
+        key = varint()
+        t = key & 7
+        if t == 0:
+            out.add(varint())
+        elif t == 1:
+            if i + 8 > n:
+                raise ValueError
+            out.add(int.from_bytes(buf[i:i + 8], "little"))
+            i += 8
+        elif t == 2:
+            ln = varint()
+            if i + ln > n:
+                raise ValueError
+            if depth < 8:
+                try:      # pode ser uma mensagem dentro de outra… ou só um texto: se não ler, ignora
+                    inner = set()
+                    _pb_numbers(buf[i:i + ln], inner, depth + 1)
+                    out |= inner
+                except (ValueError, IndexError):
+                    pass
+            i += ln
+        elif t == 5:
+            i += 4
+        else:
+            raise ValueError
+
+
+def pinned_dm_ids(token, dms):
+    """Quais dessas DMs estão fixadas. Olha a marca de fixada do canal e as configurações sincronizadas
+    da conta (favoritos/fixadas): qualquer DM citada lá conta como fixada. Na dúvida, fica aberta.
+    Levanta DiscordError se não der pra ler as configurações."""
+    ids = {c["id"] for c in dms if (c.get("flags") or 0) & CHANNEL_FLAG_PINNED}
+    res = request("GET", "/users/@me/settings-proto/1", token) or {}
+    nums = set()
+    try:
+        _pb_numbers(base64.b64decode(res.get("settings") or ""), nums)
+    except (ValueError, IndexError):
+        pass
+    return ids | {c["id"] for c in dms if int(c["id"]) in nums}
+
+
+class Closer(threading.Thread):
+    """Fecha DMs e sai de grupos (o mesmo pedido do Discord: DELETE no canal). Não apaga mensagens."""
+
+    def __init__(self, token, items, events):
+        super().__init__(daemon=True)
+        import random
+        self.rnd = random.Random()
+        self.token, self.items, self.events = token, items, events
+        self.stop_flag = threading.Event()
+
+    def run(self):
+        global _rate_listener
+        _rate_listener = lambda s: self.events.put(("log", {"text": f"Discord pediu calma, esperando {s:.0f}s…",
+                                                             "color": YELLOW}))
+        done = failed = 0
+        next_break = self.rnd.randint(20, 35)
+        for it in self.items:
+            if self.stop_flag.is_set():
+                break
+            try:
+                request("DELETE", f"/channels/{it['id']}", self.token)
+                done += 1
+                self.events.put(("closed", {"id": it["id"], "ok": True}))
+            except DiscordError as e:
+                failed += 1
+                self.events.put(("closed", {"id": it["id"], "ok": False, "text": str(e)}))
+            end = time.time() + self.rnd.uniform(0.9, 2.0)
+            if done and done >= next_break:   # respiro de vez em quando, como na limpeza
+                end += self.rnd.uniform(8, 20)
+                next_break = done + self.rnd.randint(20, 35)
+            while time.time() < end and not self.stop_flag.is_set():
+                time.sleep(0.1)
+        self.events.put(("close_done", {"done": done, "failed": failed, "stopped": self.stop_flag.is_set()}))
 DISCORD_EPOCH = 1420070400000  # ms; os IDs do Discord (snowflakes) carregam a data de criação
 
 
@@ -204,30 +303,20 @@ class Worker(threading.Thread):
     """Procura as suas mensagens, mostra a prévia, espera a confirmação e apaga das mais novas para as
     mais antigas.
 
-    limit       — para depois de apagar essa quantidade (None = todas)
-    until_ms    — não apaga nada mais antigo que essa data (None = desde o começo)
-    keep_pinned — True = as suas mensagens fixadas ficam
-    batch       — None = só a conversa channel_id; {"dms": bool, "groups": bool} = passa por todas
-                  as DMs e/ou grupos, uma conversa depois da outra
+    limit    — para depois de apagar essa quantidade (None = todas)
+    until_ms — não apaga nada mais antigo que essa data (None = desde o começo)
     """
 
-    def __init__(self, token, channel_id, delay, events, limit=None, until_ms=None, keep_pinned=True,
-                 batch=None):
+    def __init__(self, token, channel_id, delay, events, limit=None, until_ms=None):
         super().__init__(daemon=True)
         import random
         self.rnd = random.Random()
         self.token = token.strip().strip('"')
-        self.channel_id = (channel_id or "").strip()
-        self.guild_id = None
+        self.channel_id = channel_id.strip()
         self.delay = delay
         self.events = events
         self.limit = limit
         self.until_ms = until_ms
-        self.keep_pinned = keep_pinned
-        self.batch = batch
-        self.pinned_ids = set()     # suas fixadas na conversa atual (ficam quando keep_pinned)
-        self.pins_kept = 0
-        self.newest_seen = None
         self.stop_flag = threading.Event()
         self.confirm = threading.Event()   # a pessoa clicou em "Confirmar e apagar"
         self.paused = threading.Event()    # ligado = pausado
@@ -276,21 +365,27 @@ class Worker(threading.Thread):
             me = request("GET", "/users/@me", self.token)
             self.me_id = me["id"]
 
-            if self.batch:
-                self._run_batch()
+            channel = request("GET", f"/channels/{self.channel_id}", self.token)
+            self.guild_id = channel.get("guild_id")
+            if channel.get("type") in (1, 3) and is_protected(channel):
+                raise DiscordError(PROTECTED_TEXT)
+            if channel.get("type") in (1, 3):
+                names = ", ".join((r.get("global_name") or r["username"]) for r in channel.get("recipients", []))
+                self.name = channel.get("name") or names or "DM"
+                self.emit("log", text=f"Conversa com: {names}", color=MUTED)
+                self.emit("channel", name=self.name, ctype="DM")
             else:
-                channel = request("GET", f"/channels/{self.channel_id}", self.token)
-                if channel.get("type") in (1, 3) and is_protected(channel):
-                    raise DiscordError(PROTECTED_TEXT)
-                self._open_channel(channel)
-                try:
-                    self._run_search()
-                except SearchUnavailable as e:
-                    self.emit("log", text=f"Busca rápida indisponível ({e}). Vou ler o canal inteiro, demora mais.",
-                              color=YELLOW)
-                    self._run_scan()
+                self.name = f"#{channel.get('name', self.channel_id)}"
+                self.emit("log", text=f"Canal: {self.name}", color=MUTED)
+                self.emit("channel", name=self.name, ctype="Canal")
 
-            where = "nessas conversas" if self.batch else "nessa conversa"
+            try:
+                self._run_search()
+            except SearchUnavailable as e:
+                self.emit("log", text=f"Busca rápida indisponível ({e}). Vou ler o canal inteiro, demora mais.",
+                          color=YELLOW)
+                self._run_scan()
+
             if self.stop_flag.is_set():
                 if self.deleted == 0 and not self.confirmed:
                     kind, text = "cancelado", "Cancelado. Nada foi apagado."
@@ -298,57 +393,21 @@ class Worker(threading.Thread):
                     kind, text = "parado", f"Parado. {self.deleted} mensagens apagadas."
             elif self.deleted == 0 and self.skipped == 0:
                 kind = "vazio"
-                text = "Nenhuma mensagem sua nesse período." if self.until_ms else f"Nenhuma mensagem sua {where}."
+                text = "Nenhuma mensagem sua nesse período." if self.until_ms else "Nenhuma mensagem sua nessa conversa."
             else:
                 kind, text = "ok", f"Pronto! {self.deleted} mensagens apagadas."
                 if self.skipped:
                     text += f" {self.skipped} não puderam ser apagadas."
-            if self.keep_pinned and self.pins_kept:
-                text += " 1 fixada ficou." if self.pins_kept == 1 else f" {self.pins_kept} fixadas ficaram."
             self.emit("done", text=text, result=kind)
         except DiscordError as e:
             self.emit("error", text=str(e))
         except Exception as e:
             self.emit("error", text=f"Erro inesperado: {e}")
 
-    # --- qual conversa ---
-    def _open_channel(self, channel, announce=True):
-        """Passa a trabalhar nessa conversa (e avisa a interface, que abre uma entrada no histórico)."""
-        self.channel_id = channel["id"]
-        self.guild_id = channel.get("guild_id")
-        self.pinned_ids = set()
-        if channel.get("type") in (1, 3):
-            names = ", ".join((r.get("global_name") or r.get("username", "?")) for r in channel.get("recipients", []))
-            self.name = channel.get("name") or names or "DM"
-            ctype = "Grupo" if channel.get("type") == 3 else "DM"
-            log = f"Conversa com: {names}"
-        else:
-            self.name = f"#{channel.get('name', self.channel_id)}"
-            ctype, log = "Canal", f"Canal: #{channel.get('name', self.channel_id)}"
-        if announce:
-            self.emit("log", text=log, color=MUTED)
-            self.emit("channel", id=self.channel_id, name=self.name, ctype=ctype)
-
-    def _my_pins(self):
-        """IDs das SUAS mensagens fixadas nessa conversa (dentro da data limite)."""
-        try:
-            res = request("GET", f"/channels/{self.channel_id}/pins", self.token)
-        except DiscordError:
-            return set()
-        if isinstance(res, dict):   # formato novo da API: {"items": [{"message": …}]}
-            res = [i.get("message") or {} for i in res.get("items") or []]
-        return {m["id"] for m in res or [] if m.get("author", {}).get("id") == self.me_id
-                and (not self.until_ms or snowflake_ms(m["id"]) >= self.until_ms)}
-
-    def _is_kept(self, m):
-        return self.keep_pinned and (m.get("pinned") or m["id"] in self.pinned_ids)
-
     # --- apagar uma ---
     def _delete_msg(self, m):
         if m.get("type", 0) not in DELETABLE_TYPES:
             return  # mensagem de sistema (entrou na call, fixou mensagem…): não dá pra apagar
-        if self._is_kept(m):
-            return  # fixada: fica
         self._wait_pause()
         if self.stop_flag.is_set():
             return
@@ -435,8 +494,8 @@ class Worker(threading.Thread):
                 return
             self._delete_msg(m)
 
-    def _prepare(self):
-        """Conta as suas mensagens na conversa atual, sem apagar nada. Devolve o plano para _execute."""
+    def _run_search(self):
+        self.emit("log", text="Procurando suas mensagens…", color=MUTED)
         try:
             res = self._search(None)
         except DiscordError as e:
@@ -445,23 +504,31 @@ class Worker(threading.Thread):
         hits = self._hits(res)
         # o que você mandou há pouco e a busca ainda não indexou
         fresh = self._recent_mine(newer_than=hits[0]["id"] if hits else None)
-        pins = self._my_pins() if self.keep_pinned and (indexed or fresh) else set()
-        self.pinned_ids = pins
-        fresh = [m for m in fresh if not self._is_kept(m)]
-        # fixadas que a busca contou (as mais novas que ela já estão fora de `fresh`)
-        top_hit = int(hits[0]["id"]) if hits else 0
-        pinned_indexed = sum(1 for p in pins if int(p) <= top_hit)
-        self.pins_kept += len(pins)
-        top = fresh[0] if fresh else next((m for m in hits if not self._is_kept(m)), None)
-        return {"res": res, "indexed": indexed, "fresh": fresh, "pins": pins, "top": top,
-                "total": max(0, indexed - pinned_indexed) + len(fresh)}
-
-    def _execute(self, p):
-        """Apaga seguindo o plano de _prepare (da mais nova para a mais antiga)."""
-        self.pinned_ids = p["pins"]
-        self.newest_seen = p["top"]["id"] if p["top"] else None
-        res, indexed = p["res"], p["indexed"]
-        self._delete_list(p["fresh"])
+        total = indexed + len(fresh)
+        target = min(total, self.limit) if self.limit else total
+        self.emit("total", total=target)
+        if total == 0:
+            return
+        if fresh:
+            self.emit("log", text=f"{len(fresh)} mensagens recentes ainda não apareciam na busca, entraram na conta.",
+                      color=MUTED)
+        top = fresh[0] if fresh else (hits[0] if hits else None)
+        self.newest_seen = top["id"] if top else None
+        newest = snowflake_ms(top["id"]) if top else None
+        oldest = None
+        if indexed == 0:
+            oldest = snowflake_ms(fresh[-1]["id"])
+        elif not self.limit or self.limit >= total:
+            try:  # a mais antiga: mesma busca, ordem invertida
+                asc = self._hits(self._search(None, order="asc"), reverse=False)
+                oldest = snowflake_ms(asc[0]["id"]) if asc else None
+            except DiscordError:
+                pass
+        self.emit("preview", count=target, total=total, newest=newest, oldest=oldest, name=self.name, fast=True)
+        if not self._wait_confirm():
+            return
+        self.emit("log", text=f"Confirmado. Apagando {target} mensagens…", color=TEXT)
+        self._delete_list(fresh)
         while not self._done() and indexed:
             hits = self._hits(res)
             if not hits:
@@ -473,103 +540,6 @@ class Worker(threading.Thread):
             # próxima página: tudo que for mais antigo que a última vista
             res = self._search(hits[-1]["id"])
         self._sweep_live()
-
-    def _run_search(self):
-        self.emit("log", text="Procurando suas mensagens…", color=MUTED)
-        p = self._prepare()
-        total, fresh, top = p["total"], p["fresh"], p["top"]
-        target = min(total, self.limit) if self.limit else total
-        self.emit("total", total=target)
-        if p["pins"]:
-            self.emit("log", text=f"{len(p['pins'])} mensagens suas estão fixadas e vão ficar.", color=MUTED)
-        if total == 0:
-            return
-        if fresh:
-            self.emit("log", text=f"{len(fresh)} mensagens recentes ainda não apareciam na busca, entraram na conta.",
-                      color=MUTED)
-        newest = snowflake_ms(top["id"]) if top else None
-        oldest = None
-        if p["indexed"] == 0:
-            oldest = snowflake_ms(fresh[-1]["id"]) if fresh else None
-        elif not self.limit or self.limit >= total:
-            try:  # a mais antiga: mesma busca, ordem invertida
-                asc = [m for m in self._hits(self._search(None, order="asc"), reverse=False) if not self._is_kept(m)]
-                oldest = snowflake_ms(asc[0]["id"]) if asc else None
-            except DiscordError:
-                pass
-        self.emit("preview", count=target, total=total, newest=newest, oldest=oldest, name=self.name, fast=True)
-        if not self._wait_confirm():
-            return
-        self.emit("log", text=f"Confirmado. Apagando {target} mensagens…", color=TEXT)
-        self._execute(p)
-
-    # --- várias conversas: todas as DMs e/ou todos os grupos ---
-    def _run_batch(self):
-        kinds = ({1} if self.batch.get("dms") else set()) | ({3} if self.batch.get("groups") else set())
-        label = {frozenset({1, 3}): "DMs e grupos", frozenset({1}): "DMs", frozenset({3}): "grupos"}[frozenset(kinds)]
-        self.batch_label = f"todas as {label}" if kinds != {3} else "todos os grupos"
-        self.emit("log", text=f"Listando {self.batch_label}…", color=MUTED)
-        chans = [c for c in request("GET", "/users/@me/channels", self.token) or []
-                 if c.get("type") in kinds and c.get("last_message_id")]
-        prot = [c for c in chans if is_protected(c)]
-        if prot:
-            self.emit("log", text=f"{len(prot)} conversa(s) protegida(s) ficam de fora.", color=MUTED)
-        chans = [c for c in chans if not is_protected(c)]
-        if self.until_ms:   # conversa parada desde antes da data limite: nada para apagar nela
-            chans = [c for c in chans if snowflake_ms(c["last_message_id"]) >= self.until_ms]
-        chans.sort(key=lambda c: -int(c["last_message_id"]))
-        if not chans:
-            self.emit("total", total=0)
-            return
-
-        plans, no_search, found = [], [], 0
-        for i, c in enumerate(chans, 1):
-            if self.stop_flag.is_set():
-                return
-            self._open_channel(c, announce=False)
-            self.emit("counting", i=i, n=len(chans), found=found)
-            try:
-                p = self._prepare()
-            except SearchUnavailable as e:
-                self.emit("log", text=f"{self.name}: busca rápida indisponível ({e}), vou ler a conversa inteira.",
-                          color=YELLOW)
-                no_search.append(c)
-                continue
-            except DiscordError as e:
-                self.emit("log", text=f"{self.name}: pulei ({e})", color=YELLOW)
-                continue
-            if p["total"]:
-                plans.append((c, p))
-                found += p["total"]
-            if self.limit and found >= self.limit:
-                break   # já tem o bastante para a quantidade pedida
-
-        target = min(found, self.limit) if self.limit else found
-        self.emit("total", total=target)
-        if not plans and not no_search:
-            return
-        self.emit("preview", count=target, total=found, newest=None, oldest=None, name=self.batch_label, fast=True,
-                  convs=len(plans), no_search=len(no_search), pins=self.pins_kept if self.keep_pinned else 0)
-        if not self._wait_confirm():
-            return
-        self.emit("log", text=f"Confirmado. Apagando em {len(plans) + len(no_search)} conversas…", color=TEXT)
-        steps = [(c, p) for c, p in plans] + [(c, None) for c in no_search]
-        for k, (c, p) in enumerate(steps, 1):
-            if self._done():
-                return
-            self._open_channel(c)
-            self.emit("log", text=f"Conversa {k} de {len(steps)}" + (f": {p['total']} mensagens" if p else ""),
-                      color=TEXT)
-            try:
-                if p:
-                    self._execute(p)
-                else:
-                    self.pinned_ids = self._my_pins() if self.keep_pinned else set()
-                    self.pins_kept += len(self.pinned_ids)
-                    self._scan_delete()
-            except DiscordError as e:
-                self.emit("log", text=f"{self.name}: parei nessa conversa ({e}), seguindo para a próxima.",
-                          color=YELLOW)
 
     def _sweep_live(self):
         """Ao vivo: apaga também o que você mandou enquanto o CL rodava (até 5 rodadas)."""
@@ -592,12 +562,6 @@ class Worker(threading.Thread):
         self.emit("preview", count=self.limit, total=None, newest=None, oldest=None, name=self.name, fast=False)
         if not self._wait_confirm():
             return
-        if self.keep_pinned:
-            self.pinned_ids = self._my_pins()
-            self.pins_kept += len(self.pinned_ids)
-        self._scan_delete()
-
-    def _scan_delete(self):
         before, read = None, 0
         while not self._done():
             q = f"/channels/{self.channel_id}/messages?limit=100" + (f"&before={before}" if before else "")
@@ -1404,10 +1368,10 @@ class App(tk.Tk):
         self.after(150, lambda: style_titlebar(self, repaint=True))   # de novo já com a janela na tela
         self.events = queue.Queue()
         self.worker = None
-        self.batch = None          # limpeza de várias conversas de uma vez (DMs/grupos)
-        self.deleted_n = 0         # apagadas na limpeza atual (somando todas as conversas do lote)
-        self.run_until = None
         self.phase = "idle"        # idle → procurando → confirmar → apagando ⇄ pausado → idle
+        self.cphase = "idle"       # fechar DMs: idle → lendo → confirmar → fechando → idle
+        self.cplan = None
+        self.closer = None
         self.total = 0
         self.session = None
         self.history = load_history()
@@ -1497,7 +1461,7 @@ class App(tk.Tk):
 
         # comum a todas as telas
         self.t_title = T("CL", TEXT, F_TITLE)
-        self.t_sub = T("Apaga só as suas mensagens de DMs, grupos ou canais do Discord.", MUTED, F_BODY)
+        self.t_sub = T("Apaga só as suas mensagens de uma DM ou canal do Discord.", MUTED, F_BODY)
         self.t_warn = T("Contra os Termos do Discord: use por sua conta e risco.", FAINT, F_SMALL, "sw")
         self.t_credit = T(f"feito por Samufado   v{APP_VERSION}", ACCENT_HOVER, F_SMALL_B, "se")
 
@@ -1549,14 +1513,17 @@ class App(tk.Tk):
         self.p_logout = T("Sair da conta", FAINT, F_SMALL, "ne", group=g)
         self._link(self.p_logout, self._logout, hover=RED)
         self.tab_main = T("Apagar", TEXT, F_LABEL, group=g)
+        self.tab_close = T("Fechar DMs", MUTED, F_LABEL, group=g)
         self.tab_hist = T("Histórico", MUTED, F_LABEL, group=g)
         self._link(self.tab_main, lambda: self.show("main"))
+        self._link(self.tab_close, lambda: self.show("close"))
         self._link(self.tab_hist, lambda: self.show("hist"))
         self.tab_line = sky.create_line(0, 0, 1, 0, fill=ACCENT, width=max(2, S(2)), capstyle="round",
                                         tags=("ui", g))
         self._tab_to = None
         self.bind("<Control-Key-1>", lambda e: self.session and self.show("main"))
-        self.bind("<Control-Key-2>", lambda e: self.session and self.show("hist"))
+        self.bind("<Control-Key-2>", lambda e: self.session and self.show("close"))
+        self.bind("<Control-Key-3>", lambda e: self.session and self.show("hist"))
 
         # ----- apagar -----
         g = "g_main"
@@ -1568,15 +1535,6 @@ class App(tk.Tk):
         self.w_pick_btn = self._float(self.pick_btn, g)
         self.h_channel = T("Clique em Escolher para ver suas conversas, ou cole o ID.", FAINT, F_SMALL,
                            wrap=True, group=g)
-        self.l_batch = T("Ou limpar de uma vez", TEXT, F_LABEL, group=g)
-        self.opt_dms = Check(sky, "Todas as DMs", False, on_change=lambda v: self._batch_changed())
-        self.opt_groups = Check(sky, "Todos os grupos", False, on_change=lambda v: self._batch_changed())
-        self.opt_pins = Check(sky, "Apagar também as fixadas", False, on_change=lambda v: self._batch_changed())
-        self.w_opt_dms = self._float(self.opt_dms, g)
-        self.w_opt_groups = self._float(self.opt_groups, g)
-        self.w_opt_pins = self._float(self.opt_pins, g)
-        self.h_batch = T("", FAINT, F_SMALL, wrap=True, group=g)
-        self._batch_changed()
 
         self.l_limit = T("Quantidade", TEXT, F_LABEL, group=g)
         self.limit = Field(sky, placeholder="Todas")
@@ -1625,6 +1583,29 @@ class App(tk.Tk):
         self.pk_listc, self.pk_list, self.w_pk_list = self._text_box(g)
         self._list_tags(self.pk_list)
 
+        # ----- fechar DMs / sair de grupos -----
+        g = "g_close"
+        self.cl_title = T("Fechar DMs e sair de grupos", TEXT, F_LABEL, group=g)
+        self.cl_hint = T("Só tira as conversas da sua lista, nenhuma mensagem é apagada. Uma DM fechada volta "
+                         "sozinha quando alguém manda mensagem. Grupo é diferente: depois de sair, só volta se "
+                         "alguém te adicionar de novo.", FAINT, F_SMALL, wrap=True, group=g)
+        self.cl_dms = Check(sky, "Fechar as DMs", True, on_change=lambda v: self._close_reset())
+        self.cl_groups = Check(sky, "Sair dos grupos", False, on_change=lambda v: self._close_reset())
+        self.cl_keep = Check(sky, "Manter as DMs fixadas", True, on_change=lambda v: self._close_reset())
+        self.w_cl_dms = self._float(self.cl_dms, g)
+        self.w_cl_groups = self._float(self.cl_groups, g)
+        self.w_cl_keep = self._float(self.cl_keep, g)
+        self.cl_btn = Button(sky, "Ver o que vai fechar", self._close_action)
+        self.cl_cancel = Button(sky, "Cancelar", self._close_cancel, kind="ghost")
+        self.w_cl_btn = self._float(self.cl_btn, g)
+        self.w_cl_cancel = self._float(self.cl_cancel, g)
+        self.cl_status = T("Nada é fechado antes de você conferir a lista e confirmar.", MUTED, F_SMALL,
+                           wrap=True, group=g)
+        self.cl_listc, self.cl_list, self.w_cl_list = self._text_box(g)
+        self._list_tags(self.cl_list)
+        self.cl_list.tag_config("ok", foreground=GREEN, font=F_SMALL, spacing3=S(6))
+        self.cl_list.tag_config("bad", foreground=RED, font=F_SMALL, spacing3=S(6))
+
         # ----- histórico -----
         g = "g_hist"
         self.hl_title = T("Limpezas feitas", TEXT, F_LABEL, group=g)
@@ -1649,15 +1630,17 @@ class App(tk.Tk):
 
     # ---------- telas ----------
     def show(self, screen):
-        if screen in ("main", "hist", "pick") and not self.session:
+        if screen in ("main", "hist", "pick", "close") and not self.session:
             screen = "login"
         self.screen = screen
         visible = {"consent": {"g_consent"}, "login": {"g_login"}, "main": {"g_app", "g_main"},
-                   "hist": {"g_app", "g_hist"}, "pick": {"g_app", "g_pick"}}[screen]
-        for grp in ("g_consent", "g_login", "g_app", "g_main", "g_hist", "g_pick"):
+                   "hist": {"g_app", "g_hist"}, "pick": {"g_app", "g_pick"},
+                   "close": {"g_app", "g_close"}}[screen]
+        for grp in ("g_consent", "g_login", "g_app", "g_main", "g_hist", "g_pick", "g_close"):
             self.sky.itemconfig(grp, state="normal" if grp in visible else "hidden")
         self.tab_main.config(fg=TEXT if screen in ("main", "pick") else MUTED)
         self.tab_hist.config(fg=TEXT if screen == "hist" else MUTED)
+        self.tab_close.config(fg=TEXT if screen == "close" else MUTED)
         if screen == "hist":
             self._render_history()
         if screen == "pick":
@@ -1736,8 +1719,9 @@ class App(tk.Tk):
         # abas (o sublinhado desliza até a aba ativa)
         y += S(18)
         tb = self.tab_main.place(px, y)
-        self.tab_hist.place(sky.bbox(self.tab_main.id)[2] + S(24), y)
-        act = self.tab_hist if self.screen == "hist" else self.tab_main
+        self.tab_close.place(sky.bbox(self.tab_main.id)[2] + S(24), y)
+        self.tab_hist.place(sky.bbox(self.tab_close.id)[2] + S(24), y)
+        act = {"hist": self.tab_hist, "close": self.tab_close}.get(self.screen, self.tab_main)
         x1, _y1, x2, _y2 = sky.bbox(act.id)
         self._tab_to = (x1 + S(1), x2 - S(1), tb + S(6))
         if not sky.coords(self.tab_line) or sky.coords(self.tab_line)[2] - sky.coords(self.tab_line)[0] < 2:
@@ -1752,13 +1736,6 @@ class App(tk.Tk):
             win(self.w_channel, ix, y, iw - pbw - S(6), S(46))
             win(self.w_pick_btn, ix + iw - pbw - S(2), y - S(1), pbw + S(6), S(48))
             y = self.h_channel.place(ix, y + S(46) + S(5), iw) + S(14)
-            y = self.l_batch.place(ix, y) + S(4)
-            win(self.w_opt_dms, ix, y, self.opt_dms.winfo_reqwidth(), S(26))
-            win(self.w_opt_groups, ix + self.opt_dms.winfo_reqwidth() + S(18), y,
-                self.opt_groups.winfo_reqwidth(), S(26))
-            y += S(26) + S(2)
-            win(self.w_opt_pins, ix, y, self.opt_pins.winfo_reqwidth(), S(26))
-            y = self.h_batch.place(ix, y + S(26) + S(3), iw) + S(14)
             half = (iw - S(12)) / 2
             self.l_limit.place(ix, y)
             y = self.l_until.place(ix + half + S(12), y) + S(6)
@@ -1792,6 +1769,30 @@ class App(tk.Tk):
             log_bottom = max(y + S(50), bottom - S(12))
             win(self.w_log, px + S(12), y, cw - S(24), log_bottom - y)
             panels.append((px, top, px + cw, log_bottom + S(12), S(16)))
+
+        elif self.screen == "close":
+            top = y
+            y = self.cl_title.place(ix, y + P) + S(4)
+            y = self.cl_hint.place(ix, y, iw) + S(12)
+            win(self.w_cl_dms, ix, y, self.cl_dms.winfo_reqwidth(), S(26))
+            win(self.w_cl_groups, ix + self.cl_dms.winfo_reqwidth() + S(18), y, self.cl_groups.winfo_reqwidth(), S(26))
+            y += S(26) + S(2)
+            win(self.w_cl_keep, ix, y, self.cl_keep.winfo_reqwidth(), S(26))
+            y += S(26) + P - S(6)
+            panels.append((px, top, px + cw, y, S(16)))
+            y += gap - S(4)
+            two = self.cphase == "confirmar"
+            sky.itemconfig(self.w_cl_cancel, state="normal" if two else "hidden")
+            bw = S(130) if two else 0
+            if two:
+                win(self.w_cl_cancel, W - px + S(4) - bw, y, bw, S(48))
+            win(self.w_cl_btn, px - S(4), y, cw + S(8) - (bw + S(6) if two else 0), S(48))
+            y += S(48) + gap - S(4)
+            top = y
+            y = self.cl_status.place(ix, y + S(14), iw) + S(8)
+            list_bottom = max(y + S(80), bottom - S(12))
+            win(self.w_cl_list, px + S(12), y, cw - S(24), list_bottom - y)
+            panels.append((px, top, px + cw, list_bottom + S(12), S(16)))
 
         elif self.screen == "pick":
             top = y
@@ -1839,7 +1840,7 @@ class App(tk.Tk):
                     self.num_shown = self.num_target
                 self.number.config(text=str(int(round(self.num_shown))))
             # sublinhado da aba desliza
-            if self._tab_to and self.screen in ("main", "hist", "pick"):
+            if self._tab_to and self.screen in ("main", "hist", "pick", "close"):
                 c = self.sky.coords(self.tab_line)
                 if c:
                     tx1, tx2, ty = self._tab_to
@@ -1965,6 +1966,10 @@ class App(tk.Tk):
             self.write("Pare a limpeza antes de sair da conta.", YELLOW)
             self.show("main")
             return
+        if self.cphase in ("lendo", "fechando"):
+            self.show("close")
+            return
+        self._close_reset()
         forget_token()
         self.session = None
         self.pick = None
@@ -1972,25 +1977,6 @@ class App(tk.Tk):
         self.sky.itemconfig(self.av_img, image="")
         self.login_msg.config(text="Você saiu. O token salvo foi apagado deste PC.", fg=MUTED)
         self.show("login")
-
-    def _batch_mode(self):
-        """None = só a conversa escolhida; senão quais tipos de conversa limpar de uma vez."""
-        if self.opt_dms.value or self.opt_groups.value:
-            return {"dms": self.opt_dms.value, "groups": self.opt_groups.value}
-        return None
-
-    def _batch_changed(self):
-        b = self._batch_mode()
-        pins = ("As fixadas também são apagadas." if self.opt_pins.value
-                else "As suas mensagens fixadas ficam.")
-        if b:
-            what = ("todas as suas DMs e grupos" if b["dms"] and b["groups"]
-                    else "todas as suas DMs" if b["dms"] else "todos os seus grupos")
-            self.h_batch.config(text=f"Passa por {what}, uma conversa de cada vez (a conversa escolhida "
-                                     f"acima é ignorada). {pins}", fg=ACCENT_HOVER)
-        else:
-            self.h_batch.config(text=pins, fg=FAINT)
-        self._relayout()
 
     # ---------- escolher conversa ----------
     def _typed_id(self):
@@ -2140,6 +2126,199 @@ class App(tk.Tk):
         self.pick_guild["channels"] = chans
         self._render_pick()
 
+    # ---------- fechar DMs / sair de grupos ----------
+    CLOSE_IDLE_TEXT = "Nada é fechado antes de você conferir a lista e confirmar."
+
+    def _close_reset(self):
+        """Mudou uma opção (ou cancelou): a lista antiga não vale mais."""
+        if self.cphase in ("lendo", "fechando"):
+            return
+        self.cphase, self.cplan = "idle", None
+        self.cl_btn.set_label("Ver o que vai fechar", "primary")
+        self.cl_status.config(text=self.CLOSE_IDLE_TEXT, fg=MUTED)
+        self._close_list_clear()
+        self._relayout()
+
+    def _close_list_clear(self, text=""):
+        t = self.cl_list
+        t.config(state="normal")
+        t.delete("1.0", "end")
+        if text:
+            t.insert("end", text, "empty")
+        t.config(state="disabled")
+
+    def _close_cancel(self):
+        if self.cphase == "confirmar":
+            self._close_reset()
+
+    def _close_action(self):
+        if not self.session:
+            self.show("login")
+            return
+        if self.cphase == "idle":
+            if not (self.cl_dms.value or self.cl_groups.value):
+                self.cl_status.config(text="Marque Fechar as DMs e/ou Sair dos grupos.", fg=RED)
+                return
+            self.cphase = "lendo"
+            self.cl_btn.set_label("Lendo suas conversas…", "primary", enabled=False)
+            self.cl_status.config(text="Lendo suas conversas…", fg=YELLOW)
+            self._close_list_clear("Carregando…")
+            self._relayout()
+            tok, opts = self.session["token"], (self.cl_dms.value, self.cl_groups.value, self.cl_keep.value)
+
+            def work():
+                dms_on, groups_on, keep = opts
+                try:
+                    chans = request("GET", "/users/@me/channels", tok) or []
+                    pinned, perr = set(), None
+                    if dms_on and keep:
+                        try:
+                            pinned = pinned_dm_ids(tok, [c for c in chans if c.get("type") == 1])
+                        except DiscordError as e:
+                            perr = str(e)
+                    self.events.put(("close_plan", {"chans": chans, "pinned": pinned, "perr": perr,
+                                                    "dms": dms_on, "groups": groups_on}))
+                except DiscordError as e:
+                    self.events.put(("close_fail", {"text": str(e)}))
+            threading.Thread(target=work, daemon=True).start()
+        elif self.cphase == "confirmar" and self.cplan:
+            items = self.cplan["go"]
+            self.cphase = "fechando"
+            self.cplan["done"] = 0
+            self.cl_btn.set_label("Parar", "danger")
+            self.cl_status.config(text=f"Fechando… 0 de {len(items)}", fg=ACCENT_HOVER)
+            self._relayout()
+            self.closer = Closer(self.session["token"], items, self.events)
+            self.closer.start()
+        elif self.cphase == "fechando" and self.closer:
+            self.closer.stop_flag.set()
+            self.cl_btn.set_label("Parando…", "danger", enabled=False)
+
+    def _close_fail(self, text):
+        self.cphase = "idle"
+        self.cl_btn.set_label("Ver o que vai fechar", "primary")
+        self.cl_status.config(text=text, fg=RED)
+        self._close_list_clear()
+        self._relayout()
+
+    def _close_plan(self, d):
+        if self.cphase != "lendo":
+            return
+        if d["perr"]:
+            self._close_fail(f"Não deu pra ler quais DMs estão fixadas ({d['perr']}). Para não fechar nenhuma "
+                             "fixada por engano, nada foi feito. Para fechar todas, desmarque Manter as DMs fixadas.")
+            return
+        go, keep, off = [], [], {1: 0, 3: 0}
+        for c in d["chans"]:
+            t = c.get("type")
+            if t not in (1, 3):
+                continue
+            if (t == 1 and not d["dms"]) or (t == 3 and not d["groups"]):
+                off[t] += 1
+                continue
+            names = ", ".join((r.get("global_name") or r.get("username", "?")) for r in c.get("recipients", []))
+            last_id = c.get("last_message_id")
+            item = {"id": c["id"], "type": t, "label": c.get("name") or names or "Conversa",
+                    "meta": "Grupo" if t == 3 else "@" + ", @".join(r.get("username", "?")
+                                                                   for r in c.get("recipients", [])),
+                    "last": fmt_date(snowflake_ms(last_id) / 1000, hour=False) if last_id else "",
+                    "order": int(last_id or c["id"])}
+            if is_protected(c):
+                keep.append(dict(item, why="Protegida"))
+            elif t == 1 and c["id"] in d["pinned"]:
+                keep.append(dict(item, why="Fixada"))
+            else:
+                go.append(item)
+        go.sort(key=lambda x: -x["order"])
+        keep.sort(key=lambda x: -x["order"])
+        notes = []
+        if off[1]:
+            notes.append(f"{off[1]} DM{'s' if off[1] != 1 else ''} fica{'m' if off[1] != 1 else ''} aberta"
+                         f"{'s' if off[1] != 1 else ''} (Fechar as DMs desmarcado).")
+        if off[3]:
+            notes.append(f"Você continua em {off[3]} grupo{'s' if off[3] != 1 else ''} (Sair dos grupos desmarcado).")
+        self.cplan = {"go": go, "keep": keep, "notes": notes, "result": {}}
+        nd, ng = sum(1 for x in go if x["type"] == 1), sum(1 for x in go if x["type"] == 3)
+        if not go:
+            self.cphase = "idle"
+            self.cl_btn.set_label("Ver o que vai fechar", "primary")
+            self.cl_status.config(text="Nada pra fechar com essas opções.", fg=MUTED)
+        else:
+            self.cphase = "confirmar"
+            parts = []
+            if nd:
+                parts.append(f"Fechar {nd} DM{'s' if nd != 1 else ''}")
+            if ng:
+                parts.append(f"sair de {ng} grupo{'s' if ng != 1 else ''}")
+            label = " e ".join(parts)
+            self.cl_btn.set_label(label[:1].upper() + label[1:], "danger")
+            kept = f" {len(keep)} fica{'m' if len(keep) != 1 else ''} aberta{'s' if len(keep) != 1 else ''}." if keep else ""
+            self.cl_status.config(text=f"Confira a lista abaixo e confirme.{kept}", fg=YELLOW)
+        self._render_close()
+        self._relayout()
+
+    def _render_close(self):
+        p = self.cplan
+        t = self.cl_list
+        t.config(state="normal")
+        t.delete("1.0", "end")
+        if p:
+            def row(x, meta, tag="meta"):
+                t.insert("end", x["label"], "name")
+                t.insert("end", "\t" + x["last"], "date")
+                t.insert("end", "\n", "name")
+                t.insert("end", meta + "\n", tag)
+
+            if p["go"]:
+                t.insert("end", "Vão fechar\n", "section")
+            for x in p["go"]:
+                res = p["result"].get(x["id"])
+                if res is None:
+                    row(x, x["meta"] + ("  ·  sair do grupo" if x["type"] == 3 else ""))
+                elif res is True:
+                    row(x, "Você saiu do grupo" if x["type"] == 3 else "Fechada", "ok")
+                else:
+                    row(x, f"Não deu: {res}", "bad")
+            if p["keep"]:
+                t.insert("end", "Ficam abertas\n", "section")
+            for x in p["keep"]:
+                row(x, f"{x['why']}  ·  {x['meta']}")
+            for n in p["notes"]:
+                t.insert("end", n + "\n", "empty")
+        t.config(state="disabled")
+
+    def _closed(self, d):
+        p = self.cplan
+        if not p:
+            return
+        p["result"][d["id"]] = True if d["ok"] else d.get("text") or "erro"
+        p["done"] = p.get("done", 0) + 1
+        if self.cphase == "fechando":
+            self.cl_status.config(text=f"Fechando… {p['done']} de {len(p['go'])}", fg=ACCENT_HOVER)
+        self._render_close()
+
+    def _close_done(self, d):
+        self.cphase = "idle"
+        self.closer = None
+        self.pick = None          # a lista de conversas mudou
+        self.cl_btn.set_label("Ver o que vai fechar", "primary")
+        res = self.cplan["result"] if self.cplan else {}
+        types = {x["id"]: x["type"] for x in (self.cplan or {}).get("go", [])}
+        nd = sum(1 for i, ok in res.items() if ok is True and types.get(i) == 1)
+        ng = sum(1 for i, ok in res.items() if ok is True and types.get(i) == 3)
+        parts = []
+        if nd or not ng:
+            parts.append(f"{nd} DM{'s' if nd != 1 else ''} fechada{'s' if nd != 1 else ''}")
+        if ng:
+            parts.append(f"saiu de {ng} grupo{'s' if ng != 1 else ''}")
+        text = ("Parado: " if d["stopped"] else "Pronto: ") + ", ".join(parts) + "."
+        if d["failed"]:
+            text += f" {d['failed']} não deu pra fechar."
+        self.cl_status.config(text=text, fg=YELLOW if d["stopped"] or d["failed"] else GREEN)
+        self.write(text.replace(":", " (fechar DMs):", 1), MUTED)
+        self._render_close()
+        self._relayout()
+
     # ---------- histórico ----------
     def _summary(self, r):
         parts = [f"{r.get('deleted', 0)} apagadas"]
@@ -2219,10 +2398,6 @@ class App(tk.Tk):
         if r.get("status") != "parado":
             return
         self.chosen = (r["channel_id"], r.get("name") or r["channel_id"])
-        self.opt_dms.value = self.opt_groups.value = False   # continuar é só dessa conversa
-        self.opt_dms._draw()
-        self.opt_groups._draw()
-        self._batch_changed()
         self.channel.set(r["channel_id"])
         self.h_channel.config(text=f"Escolhida: {self.chosen[1]}", fg=ACCENT_HOVER)
         left = (r["limit"] - r.get("deleted", 0)) if r.get("limit") else None
@@ -2308,12 +2483,11 @@ class App(tk.Tk):
         if not self.session:
             self.show("login")
             return
-        batch = self._batch_mode()
-        ch = "" if batch else self.channel.get().strip()
-        if not batch and not ch:
-            self.write("Escolha uma conversa, cole o ID ou marque Todas as DMs / Todos os grupos.", RED)
+        ch = self.channel.get().strip()
+        if not ch:
+            self.write("Escolha uma conversa ou cole o ID.", RED)
             return
-        if not batch and not ch.isdigit():
+        if not ch.isdigit():
             self.write("O ID tem que ser só números.", RED)
             return
         limit_s, until_s = self.limit.get().strip(), self.until.get().strip()
@@ -2350,38 +2524,14 @@ class App(tk.Tk):
         self.eta.config(text="")
         self.set_status("Procurando…", YELLOW)
         self._set_phase("procurando")
-        self.deleted_n = 0
-        self.batch = batch
-        self.run_until = until_s or None
-        if batch:
-            self.run = None    # no lote, cada conversa vira uma entrada no histórico quando começa
-        else:
-            self.run = self._new_run(ch, self.chosen[1] if self.chosen and self.chosen[0] == ch else ch, "", limit)
-        self.delay_used = self.delay.value
-        self.worker = Worker(self.session["token"], ch, self.delay.value, self.events, limit, until_ms,
-                             keep_pinned=not self.opt_pins.value, batch=batch)
-        self.worker.start()
-
-    def _new_run(self, cid, name, kind, limit):
         user = self.session["user"]
-        return {"started": time.time(), "finished": None, "channel_id": cid, "name": name, "kind": kind,
-                "account": f"@{user['username']}", "limit": limit, "until": self.run_until,
-                "deleted": 0, "skipped": 0, "status": "rodando", "messages": []}
-
-    def _close_run(self, status, keep_empty=False):
-        """Fecha a conversa atual no histórico (só entra se apagou alguma coisa)."""
-        r, self.run = self.run, None
-        if not r:
-            return
-        r["finished"] = time.time()
-        r["status"] = status
-        if r["deleted"] or keep_empty:
-            if r not in self.history["runs"]:
-                self.history["runs"].append(r)
-            self._save_run()
-        elif r in self.history["runs"]:
-            self.history["runs"].remove(r)
-            self._save_run()
+        self.run = {"started": time.time(), "finished": None, "channel_id": ch,
+                    "name": self.chosen[1] if self.chosen and self.chosen[0] == ch else ch, "kind": "",
+                    "account": f"@{user['username']}", "limit": limit, "until": until_s or None,
+                    "deleted": 0, "skipped": 0, "status": "rodando", "messages": []}
+        self.delay_used = self.delay.value
+        self.worker = Worker(self.session["token"], ch, self.delay.value, self.events, limit, until_ms)
+        self.worker.start()
 
     def stop(self):
         if self.worker:
@@ -2400,7 +2550,7 @@ class App(tk.Tk):
         self._last_eta = time.time()
         if self.phase != "apagando":
             return
-        n = self.deleted_n
+        n = self.run["deleted"] if self.run else 0
         brk = getattr(self, "break_end", 0) - time.time()
         if brk > 0:
             self.eta.config(text=f"volta em {fmt_dur(brk)}")
@@ -2438,16 +2588,6 @@ class App(tk.Tk):
             else:
                 when = ""
             short = name if len(name) <= 30 else name[:29] + "…"
-            convs = d.get("convs")
-            if convs is not None:   # lote: várias conversas
-                more = d.get("no_search") or 0
-                short = f"{convs + more} conversa{'s' if convs + more != 1 else ''}"
-                name = f"{short} ({name})"
-                if more:
-                    self.write(f"{more} conversa(s) não deixaram contar pela busca: entram no fim, lidas "
-                               "inteiras, e as mensagens delas não estão nesse número.", YELLOW)
-                if d.get("pins"):
-                    self.write(f"{d['pins']} mensagens suas fixadas ficam de fora.", MUTED)
             self.counter.config(text=f"para apagar em {short}")
             self.eta.config(text=f"vai levar uns {fmt_dur(count * self._per_msg())}")
             extra = f" (de {d['total']} no total)" if d.get("total") and d["total"] != count else ""
@@ -2474,7 +2614,7 @@ class App(tk.Tk):
             self.after(10000, self._restart)
         label = {"ok": "Concluído", "vazio": "Nada pra apagar", "parado": "Parado", "cancelado": "Cancelado"}
         self.set_status(label.get(kind, "Erro"), YELLOW if kind in ("parado", "cancelado") else color)
-        n = self.deleted_n
+        n = self.run["deleted"] if self.run else 0
         self.set_number(n)
         if kind == "ok":
             self.bar.set(1, GREEN)
@@ -2485,8 +2625,18 @@ class App(tk.Tk):
             self.counter.config(text=text)
         self.eta.config(text=f"levou {fmt_dur(time.time() - self.t_start, approx=False)}"
                         if kind in ("ok", "parado") else "")
-        # tentativas em que nada foi apagado (erro, cancelada, vazia) não entram no histórico
-        self._close_run(kind, keep_empty=kind == "ok" and not self.batch)
+        if self.run:
+            self.run["finished"] = time.time()
+            self.run["status"] = kind
+            # tentativas em que nada foi apagado (erro, cancelada, vazia) não entram no histórico
+            if n or kind == "ok":
+                if self.run not in self.history["runs"]:
+                    self.history["runs"].append(self.run)
+                self._save_run()
+            elif self.run in self.history["runs"]:
+                self.history["runs"].remove(self.run)
+                self._save_run()
+            self.run = None
         if self.screen == "hist":
             self._render_history()
 
@@ -2514,7 +2664,7 @@ class App(tk.Tk):
 
     def _can_restart(self):
         """Só reabre parado: nunca no meio de uma limpeza nem com o token digitado pela metade."""
-        if self.phase != "idle":
+        if self.phase != "idle" or self.cphase in ("lendo", "fechando"):
             return False
         if self.screen == "login" and self.lg_token.get().strip():
             return False
@@ -2554,17 +2704,10 @@ class App(tk.Tk):
                 kind, d = self.events.get_nowait()
                 if kind == "log":
                     self.write(d["text"], d.get("color", MUTED))
-                elif kind == "channel" and self.batch:
-                    self._close_run("ok")      # a conversa anterior do lote terminou
-                    self.run = self._new_run(d["id"], d["name"], d["ctype"], None)
                 elif kind == "channel" and self.run:
                     if self.run["name"] == self.run["channel_id"] or not self.chosen:
                         self.run["name"] = d["name"]
                     self.run["kind"] = d["ctype"]
-                elif kind == "counting":
-                    self.counter.config(text=f"Contando: conversa {d['i']} de {d['n']}, "
-                                             f"{d['found']} mensagens até agora")
-                    self.set_number(d["found"])
                 elif kind == "total":
                     self.total = max(d["total"] or 0, self.total) if d.get("live") else (d["total"] or 0)
                     if d.get("live") and self.phase in ("apagando", "pausado"):
@@ -2577,7 +2720,7 @@ class App(tk.Tk):
                     self.counter.config(text=f"apagadas, {d['count']} mensagens lidas")
                     self.set_status("Lendo o canal…", YELLOW)
                 elif kind == "deleted":
-                    n = self.deleted_n = d["n"]
+                    n = d["n"]
                     self.del_times = (self.del_times + [time.time()])[-20:]
                     self.set_number(n)
                     if self.total:
@@ -2589,7 +2732,7 @@ class App(tk.Tk):
                     if self.run:
                         if self.run not in self.history["runs"]:
                             self.history["runs"].append(self.run)   # entra no histórico na 1ª apagada
-                        self.run["deleted"] += 1
+                        self.run["deleted"] = n
                         self.run["messages"].append({"id": d["id"], "sent": snowflake_ms(d["id"]),
                                                      "content": d["content"], "attachments": d["attachments"]})
                         if n == 1 or n % 25 == 0:
@@ -2616,6 +2759,14 @@ class App(tk.Tk):
                     self._pick_channels(d)
                 elif kind == "updated":
                     self._updated(d)
+                elif kind == "close_plan":
+                    self._close_plan(d)
+                elif kind == "close_fail":
+                    self._close_fail(d["text"])
+                elif kind == "closed":
+                    self._closed(d)
+                elif kind == "close_done":
+                    self._close_done(d)
                 elif kind == "pick_fail":
                     self._pick_message(f"Não deu pra carregar: {d['text']}")
         except queue.Empty:

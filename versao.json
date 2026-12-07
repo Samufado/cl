@@ -1,7 +1,7 @@
 {
-  "versao": "2.1.5",
-  "arquivo": "versoes/CL-2.1.5.pyw",
-  "sha256": "e8a0b151068a790c52dd601fe87d810dcfdec3a444196e172dc47b67645e9d76",
-  "novidades": "Fundo não pisca mais ao maximizar ou trocar de aba",
-  "data": "2026-12-06"
+  "versao": "2.1.6",
+  "arquivo": "versoes/CL-2.1.6.pyw",
+  "sha256": "26e2cbecb7753c4e8c166b51af9e85e9893a193318075f12914b5f8421dfa234",
+  "novidades": "Nova aba Fechar DMs: fecha DMs e sai de grupos, mantendo as fixadas se quiser. Apagar volta a ser uma conversa por vez",
+  "data": "2026-12-07"
 }
