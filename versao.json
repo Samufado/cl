@@ -1,7 +1,7 @@
 {
-  "versao": "2.1.6",
-  "arquivo": "versoes/CL-2.1.6.pyw",
-  "sha256": "26e2cbecb7753c4e8c166b51af9e85e9893a193318075f12914b5f8421dfa234",
-  "novidades": "Nova aba Fechar DMs: fecha DMs e sai de grupos, mantendo as fixadas se quiser. Apagar volta a ser uma conversa por vez",
+  "versao": "2.2.0",
+  "arquivo": "versoes/CL-2.2.0.pyw",
+  "sha256": "03fc833b0ff4293d4a8cb6c5a98f16dffd96f81a4b5c425601c69f672618a1e8",
+  "novidades": "Abas novas DMs, Grupos e Servidores: escolha na lista quais DMs ficam e de quais grupos sair; em Servidores, apague suas mensagens do servidor todo (ou deixe canais de fora) e saia no final",
   "data": "2026-12-07"
 }

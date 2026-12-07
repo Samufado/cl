@@ -89,11 +89,12 @@ class DiscordError(Exception):
     pass
 
 
-def request(method, path, token):
+def request(method, path, token, data=None):
     while True:
         req = urllib.request.Request(
             API + path,
             method=method,
+            data=json.dumps(data).encode() if data is not None else None,
             headers={
                 "Authorization": token,
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
@@ -134,7 +135,7 @@ def yield_wait(seconds):
 
 # ---------- worker ----------
 # ---------- versão e atualização automática ----------
-APP_VERSION = "2.1.6"
+APP_VERSION = "2.2.0"
 # onde ficam as versões novas (repositório público no GitHub). Vazio = não procura atualização.
 UPDATE_BASE = "https://raw.githubusercontent.com/Samufado/cl/main/"
 
@@ -248,7 +249,7 @@ def pinned_dm_ids(token, dms):
         _pb_numbers(base64.b64decode(res.get("settings") or ""), nums)
     except (ValueError, IndexError):
         pass
-    return ids | {c["id"] for c in dms if int(c["id"]) in nums}
+    return ids | {c["id"] for c in dms if str(c["id"]).isdigit() and int(c["id"]) in nums}
 
 
 class Closer(threading.Thread):
@@ -358,33 +359,15 @@ class Worker(threading.Thread):
         while self.paused.is_set() and not self.stop_flag.is_set():
             time.sleep(0.2)
 
+    WHERE = "nessa conversa"
+
     def run(self):
         global _rate_listener
         _rate_listener = lambda s: self.emit("log", text=f"Discord pediu calma, esperando {s:.0f}s…", color=YELLOW)
         try:
             me = request("GET", "/users/@me", self.token)
             self.me_id = me["id"]
-
-            channel = request("GET", f"/channels/{self.channel_id}", self.token)
-            self.guild_id = channel.get("guild_id")
-            if channel.get("type") in (1, 3) and is_protected(channel):
-                raise DiscordError(PROTECTED_TEXT)
-            if channel.get("type") in (1, 3):
-                names = ", ".join((r.get("global_name") or r["username"]) for r in channel.get("recipients", []))
-                self.name = channel.get("name") or names or "DM"
-                self.emit("log", text=f"Conversa com: {names}", color=MUTED)
-                self.emit("channel", name=self.name, ctype="DM")
-            else:
-                self.name = f"#{channel.get('name', self.channel_id)}"
-                self.emit("log", text=f"Canal: {self.name}", color=MUTED)
-                self.emit("channel", name=self.name, ctype="Canal")
-
-            try:
-                self._run_search()
-            except SearchUnavailable as e:
-                self.emit("log", text=f"Busca rápida indisponível ({e}). Vou ler o canal inteiro, demora mais.",
-                          color=YELLOW)
-                self._run_scan()
+            self._body()
 
             if self.stop_flag.is_set():
                 if self.deleted == 0 and not self.confirmed:
@@ -393,16 +376,45 @@ class Worker(threading.Thread):
                     kind, text = "parado", f"Parado. {self.deleted} mensagens apagadas."
             elif self.deleted == 0 and self.skipped == 0:
                 kind = "vazio"
-                text = "Nenhuma mensagem sua nesse período." if self.until_ms else "Nenhuma mensagem sua nessa conversa."
+                text = "Nenhuma mensagem sua nesse período." if self.until_ms else f"Nenhuma mensagem sua {self.WHERE}."
             else:
                 kind, text = "ok", f"Pronto! {self.deleted} mensagens apagadas."
                 if self.skipped:
                     text += f" {self.skipped} não puderam ser apagadas."
-            self.emit("done", text=text, result=kind)
+            self.emit("done", text=text, result=kind, complete=self._complete(kind))
         except DiscordError as e:
             self.emit("error", text=str(e))
         except Exception as e:
             self.emit("error", text=f"Erro inesperado: {e}")
+
+    def _complete(self, kind):
+        """Terminou tudo (não parou na Quantidade com mensagens sobrando)."""
+        if kind == "vazio":
+            return True
+        found = getattr(self, "found", None)
+        return kind == "ok" and (self.limit is None or (found is not None and found <= self.limit))
+
+    def _body(self):
+        channel = request("GET", f"/channels/{self.channel_id}", self.token)
+        self.guild_id = channel.get("guild_id")
+        if channel.get("type") in (1, 3) and is_protected(channel):
+            raise DiscordError(PROTECTED_TEXT)
+        if channel.get("type") in (1, 3):
+            names = ", ".join((r.get("global_name") or r["username"]) for r in channel.get("recipients", []))
+            self.name = channel.get("name") or names or "DM"
+            self.emit("log", text=f"Conversa com: {names}", color=MUTED)
+            self.emit("channel", name=self.name, ctype="DM")
+        else:
+            self.name = f"#{channel.get('name', self.channel_id)}"
+            self.emit("log", text=f"Canal: {self.name}", color=MUTED)
+            self.emit("channel", name=self.name, ctype="Canal")
+
+        try:
+            self._run_search()
+        except SearchUnavailable as e:
+            self.emit("log", text=f"Busca rápida indisponível ({e}). Vou ler o canal inteiro, demora mais.",
+                      color=YELLOW)
+            self._run_scan()
 
     # --- apagar uma ---
     def _delete_msg(self, m):
@@ -412,7 +424,7 @@ class Worker(threading.Thread):
         if self.stop_flag.is_set():
             return
         try:
-            request("DELETE", f"/channels/{self.channel_id}/messages/{m['id']}", self.token)
+            request("DELETE", f"/channels/{m.get('channel_id') or self.channel_id}/messages/{m['id']}", self.token)
         except DiscordError as e:
             self.skipped += 1
             self.emit("log", text=f"Pulei uma mensagem: {e}", color=YELLOW)
@@ -428,9 +440,11 @@ class Worker(threading.Thread):
             self.next_break = self._new_break_at(self.deleted)
 
     # --- jeito rápido: a busca do Discord só devolve as SUAS mensagens ---
-    def _search(self, max_id, order="desc"):
+    def _search(self, max_id, order="desc", channels=None):
         if self.guild_id:
-            path = f"/guilds/{self.guild_id}/messages/search?channel_id={self.channel_id}&"
+            path = f"/guilds/{self.guild_id}/messages/search?"
+            for c in (channels or ([self.channel_id] if self.channel_id else [])):
+                path += f"channel_id={c}&"
         else:
             path = f"/channels/{self.channel_id}/messages/search?"
         path += f"author_id={self.me_id}&include_nsfw=true&sort_by=timestamp&sort_order={order}"
@@ -505,6 +519,7 @@ class Worker(threading.Thread):
         # o que você mandou há pouco e a busca ainda não indexou
         fresh = self._recent_mine(newer_than=hits[0]["id"] if hits else None)
         total = indexed + len(fresh)
+        self.found = total
         target = min(total, self.limit) if self.limit else total
         self.emit("total", total=target)
         if total == 0:
@@ -578,6 +593,85 @@ class Worker(threading.Thread):
             read += len(batch)
             before = batch[-1]["id"]
             self.emit("scan", count=read)
+
+
+class GuildWorker(Worker):
+    """Apaga as suas mensagens de um servidor inteiro (todos os canais e tópicos), menos os canais em
+    `keep`. Usa a busca do servidor: cada mensagem é apagada no canal onde ela está."""
+
+    WHERE = "nesse servidor"
+
+    def __init__(self, token, guild_id, name, keep, delay, events, limit=None, until_ms=None):
+        super().__init__(token, "", delay, events, limit, until_ms)
+        self.guild_id, self.gname, self.keep = str(guild_id), name, set(keep or ())
+
+    def _body(self):
+        self.name = self.gname
+        n = len(self.keep)
+        self.emit("log", text=f"Servidor: {self.name}" + (f" (menos {n} canal{'is' if n != 1 else ''})" if n else
+                                                           " (todos os canais)"), color=MUTED)
+        self.emit("channel", name=self.name, ctype="Servidor")
+        self._run_guild()
+
+    def _kept(self, m, parents):
+        cid = m.get("channel_id")
+        return cid in self.keep or parents.get(cid) in self.keep
+
+    def _page(self, res):
+        """(todas as minhas da página, as que vão ser apagadas). Mensagens de tópicos contam pelo canal-pai."""
+        parents = {t.get("id"): t.get("parent_id") for t in res.get("threads") or []}
+        seen, mine = set(), []
+        for group in res.get("messages") or []:
+            for m in (group if isinstance(group, list) else [group]):
+                if m.get("author", {}).get("id") == self.me_id and m["id"] not in seen:
+                    seen.add(m["id"])
+                    mine.append(m)
+        mine.sort(key=lambda m: int(m["id"]), reverse=True)
+        go = [m for m in mine if m.get("type", 0) in DELETABLE_TYPES and not self._kept(m, parents)]
+        return mine, go
+
+    def _run_guild(self):
+        self.emit("log", text="Procurando suas mensagens no servidor…", color=MUTED)
+        res = self._search(None)
+        total = int(res.get("total_results") or 0)
+        if self.keep and total:
+            try:   # tira da conta o que está nos canais que ficam
+                skip = int(self._search(None, channels=sorted(self.keep)).get("total_results") or 0)
+                total = max(0, total - skip)
+            except DiscordError:
+                pass
+        self.found = total
+        target = min(total, self.limit) if self.limit else total
+        self.emit("total", total=target)
+        if total == 0:
+            return
+        mine, go = self._page(res)
+        newest = snowflake_ms(go[0]["id"]) if go else None
+        oldest = None
+        if not self.keep and (not self.limit or self.limit >= total):
+            try:
+                asc, _ = self._page(self._search(None, order="asc"))
+                oldest = snowflake_ms(asc[-1]["id"]) if asc else None
+            except DiscordError:
+                pass
+        self.emit("preview", count=target, total=total, newest=newest, oldest=oldest, name=self.name, fast=True)
+        if not self._wait_confirm():
+            return
+        self.emit("log", text=f"Confirmado. Apagando {target} mensagens…", color=TEXT)
+        for _ in range(3):   # depois de passar por tudo, confere de novo o que a busca ainda mostra
+            before = self.deleted
+            while not self._done() and mine:
+                for m in go:
+                    if self._done():
+                        return
+                    self._delete_msg(m)
+                res = self._search(mine[-1]["id"])
+                mine, go = self._page(res)
+            if self._done() or self.deleted == before:
+                return
+            mine, go = self._page(self._search(None))
+            if not go:
+                return
 
 
 # ---------- interface ----------
@@ -1170,6 +1264,10 @@ class Check(tk.Canvas):
         self.has_focus = on
         self._draw()
 
+    def set(self, v):
+        self.value = bool(v)
+        self._draw()
+
     def toggle(self, _e=None):
         self.value = not self.value
         self._draw()
@@ -1369,9 +1467,14 @@ class App(tk.Tk):
         self.events = queue.Queue()
         self.worker = None
         self.phase = "idle"        # idle → procurando → confirmar → apagando ⇄ pausado → idle
-        self.cphase = "idle"       # fechar DMs: idle → lendo → confirmar → fechando → idle
-        self.cplan = None
+        # abas DMs (1) e Grupos (3): idle → lendo → pronto ⇄ confirmar → fechando → feito
+        self.cst = {k: {"phase": "idle", "items": [], "keep": set(), "result": {}, "msg": None} for k in (1, 3)}
         self.closer = None
+        self.closing_kind = None
+        # aba Servidores
+        self.sv = {"guilds": None, "loading": False, "guild": None, "chans": None, "keep": set(),
+                   "mode": "all", "lphase": "idle", "msg": None}
+        self.chosen_guild = None   # servidor escolhido para limpar na aba Apagar
         self.total = 0
         self.session = None
         self.history = load_history()
@@ -1453,6 +1556,37 @@ class App(tk.Tk):
         t.tag_config("empty", foreground=FAINT, font=F_BODY, spacing1=S(4))
         t.bind("<Configure>", lambda e: t.config(tabs=(max(S(50), e.width - S(8)), "right")))
 
+    def _row_tags(self, t):
+        """Lista em que cada linha é clicável e tem um rótulo à direita (fica / fecha)."""
+        self._list_tags(t)
+        t.tag_config("keep", foreground=GREEN, font=F_SMALL_B)
+        t.tag_config("go", foreground=RED, font=F_SMALL_B)
+        t.tag_config("fixed", foreground=FAINT, font=F_SMALL_B)
+        t.tag_config("ok", foreground=GREEN, font=F_SMALL, spacing3=S(6))
+        t.tag_config("bad", foreground=RED, font=F_SMALL, spacing3=S(6))
+
+    def _rows_begin(self, t):
+        y = t.yview()[0]
+        t.config(state="normal")
+        t.delete("1.0", "end")
+        return y
+
+    def _rows_end(self, t, y):
+        t.config(state="disabled")
+        t.yview_moveto(y)     # trocar uma linha não pode jogar a lista lá pro topo
+
+    def _row(self, t, i, name, right, right_tag, meta, meta_tag="meta", on_click=None):
+        tag = f"row{i}"
+        t.insert("end", name, ("name", tag))
+        t.insert("end", "\t" + right, (right_tag, tag))
+        t.insert("end", "\n", ("name", tag))
+        t.insert("end", meta + "\n", (meta_tag, tag))
+        t.tag_config(tag, lmargin1=S(8), lmargin2=S(8), rmargin=S(8), background=INSET)
+        if on_click:
+            t.tag_bind(tag, "<Button-1>", lambda e: on_click())
+            t.tag_bind(tag, "<Enter>", lambda e: (t.config(cursor="hand2"), t.tag_config(tag, background=FIELD)))
+            t.tag_bind(tag, "<Leave>", lambda e: (t.config(cursor="arrow"), t.tag_config(tag, background=INSET)))
+
     def _build(self):
         sky = self.sky
 
@@ -1512,18 +1646,17 @@ class App(tk.Tk):
         self.p_name = T("", TEXT, F_LABEL, "ne", group=g)
         self.p_logout = T("Sair da conta", FAINT, F_SMALL, "ne", group=g)
         self._link(self.p_logout, self._logout, hover=RED)
-        self.tab_main = T("Apagar", TEXT, F_LABEL, group=g)
-        self.tab_close = T("Fechar DMs", MUTED, F_LABEL, group=g)
-        self.tab_hist = T("Histórico", MUTED, F_LABEL, group=g)
-        self._link(self.tab_main, lambda: self.show("main"))
-        self._link(self.tab_close, lambda: self.show("close"))
-        self._link(self.tab_hist, lambda: self.show("hist"))
+        self.tabs = []
+        for key, label in (("main", "Apagar"), ("dms", "DMs"), ("groups", "Grupos"), ("servers", "Servidores"),
+                           ("hist", "Histórico")):
+            tab = T(label, MUTED, F_LABEL, group=g)
+            self._link(tab, lambda key=key: self.show(key))
+            self.tabs.append((key, tab))
         self.tab_line = sky.create_line(0, 0, 1, 0, fill=ACCENT, width=max(2, S(2)), capstyle="round",
                                         tags=("ui", g))
         self._tab_to = None
-        self.bind("<Control-Key-1>", lambda e: self.session and self.show("main"))
-        self.bind("<Control-Key-2>", lambda e: self.session and self.show("close"))
-        self.bind("<Control-Key-3>", lambda e: self.session and self.show("hist"))
+        for i, (key, _tab) in enumerate(self.tabs):
+            self.bind(f"<Control-Key-{i + 1}>", lambda e, key=key: self.session and self.show(key))
 
         # ----- apagar -----
         g = "g_main"
@@ -1583,28 +1716,58 @@ class App(tk.Tk):
         self.pk_listc, self.pk_list, self.w_pk_list = self._text_box(g)
         self._list_tags(self.pk_list)
 
-        # ----- fechar DMs / sair de grupos -----
+        # ----- DMs / grupos (as duas abas usam os mesmos widgets) -----
         g = "g_close"
-        self.cl_title = T("Fechar DMs e sair de grupos", TEXT, F_LABEL, group=g)
-        self.cl_hint = T("Só tira as conversas da sua lista, nenhuma mensagem é apagada. Uma DM fechada volta "
-                         "sozinha quando alguém manda mensagem. Grupo é diferente: depois de sair, só volta se "
-                         "alguém te adicionar de novo.", FAINT, F_SMALL, wrap=True, group=g)
-        self.cl_dms = Check(sky, "Fechar as DMs", True, on_change=lambda v: self._close_reset())
-        self.cl_groups = Check(sky, "Sair dos grupos", False, on_change=lambda v: self._close_reset())
-        self.cl_keep = Check(sky, "Manter as DMs fixadas", True, on_change=lambda v: self._close_reset())
-        self.w_cl_dms = self._float(self.cl_dms, g)
-        self.w_cl_groups = self._float(self.cl_groups, g)
-        self.w_cl_keep = self._float(self.cl_keep, g)
-        self.cl_btn = Button(sky, "Ver o que vai fechar", self._close_action)
+        self.cl_title = T("", TEXT, F_LABEL, group=g)
+        self.cl_refresh = T("Atualizar lista", MUTED, F_SMALL_B, "ne", group=g)
+        self._link(self.cl_refresh, lambda: self._close_load(self._ckind()))
+        self.cl_hint = T("", FAINT, F_SMALL, wrap=True, group=g)
+        self.cl_btn = Button(sky, "", self._close_action)
         self.cl_cancel = Button(sky, "Cancelar", self._close_cancel, kind="ghost")
         self.w_cl_btn = self._float(self.cl_btn, g)
         self.w_cl_cancel = self._float(self.cl_cancel, g)
-        self.cl_status = T("Nada é fechado antes de você conferir a lista e confirmar.", MUTED, F_SMALL,
-                           wrap=True, group=g)
+        self.cl_status = T("", MUTED, F_SMALL, wrap=True, group=g)
+        self.cl_filter = Field(sky, placeholder="Buscar por nome")
+        self.w_cl_filter = self._float(self.cl_filter, g)
+        self.cl_filter.entry.bind("<KeyRelease>", lambda e: self._render_close())
+        self.cl_all_keep = T("", ACCENT_HOVER, F_SMALL_B, group=g)
+        self.cl_all_go = T("", ACCENT_HOVER, F_SMALL_B, group=g)
+        self._link(self.cl_all_keep, lambda: self._close_all(True), hover=TEXT)
+        self._link(self.cl_all_go, lambda: self._close_all(False), hover=TEXT)
         self.cl_listc, self.cl_list, self.w_cl_list = self._text_box(g)
-        self._list_tags(self.cl_list)
-        self.cl_list.tag_config("ok", foreground=GREEN, font=F_SMALL, spacing3=S(6))
-        self.cl_list.tag_config("bad", foreground=RED, font=F_SMALL, spacing3=S(6))
+        self._row_tags(self.cl_list)
+
+        # ----- servidores -----
+        g = "g_srv"
+        self.sv_title = T("Sair de servidores", TEXT, F_LABEL, group=g)
+        self.sv_back = T("Todos os servidores", MUTED, F_SMALL_B, "ne", group=g)
+        self._link(self.sv_back, self._srv_back)
+        self.sv_hint = T("", FAINT, F_SMALL, wrap=True, group=g)
+        self.sv_modes = {
+            "all": Check(sky, "Apagar minhas mensagens do servidor todo", True,
+                         on_change=lambda v: self._srv_mode("all")),
+            "pick": Check(sky, "Escolher os canais que NÃO vão ser limpos", False,
+                          on_change=lambda v: self._srv_mode("pick")),
+            "none": Check(sky, "Não apagar nada, só sair", False, on_change=lambda v: self._srv_mode("none")),
+        }
+        self.w_sv_modes = {k: self._float(c, g) for k, c in self.sv_modes.items()}
+        self.sv_leave = Check(sky, "Sair do servidor quando terminar de apagar", True,
+                              on_change=lambda v: self._render_srv())
+        self.w_sv_leave = self._float(self.sv_leave, g)
+        self.sv_btn = Button(sky, "", self._srv_action)
+        self.sv_cancel = Button(sky, "Cancelar", self._srv_cancel, kind="ghost")
+        self.w_sv_btn = self._float(self.sv_btn, g)
+        self.w_sv_cancel = self._float(self.sv_cancel, g)
+        self.sv_status = T("", MUTED, F_SMALL, wrap=True, group=g)
+        self.sv_filter = Field(sky, placeholder="Buscar por nome")
+        self.w_sv_filter = self._float(self.sv_filter, g)
+        self.sv_filter.entry.bind("<KeyRelease>", lambda e: self._render_srv())
+        self.sv_all_keep = T("Manter todos", ACCENT_HOVER, F_SMALL_B, group=g)
+        self.sv_all_go = T("Limpar todos", ACCENT_HOVER, F_SMALL_B, group=g)
+        self._link(self.sv_all_keep, lambda: self._srv_all(True), hover=TEXT)
+        self._link(self.sv_all_go, lambda: self._srv_all(False), hover=TEXT)
+        self.sv_listc, self.sv_list, self.w_sv_list = self._text_box(g)
+        self._row_tags(self.sv_list)
 
         # ----- histórico -----
         g = "g_hist"
@@ -1630,22 +1793,34 @@ class App(tk.Tk):
 
     # ---------- telas ----------
     def show(self, screen):
-        if screen in ("main", "hist", "pick", "close") and not self.session:
+        if screen in self.APP_SCREENS and not self.session:
             screen = "login"
         self.screen = screen
         visible = {"consent": {"g_consent"}, "login": {"g_login"}, "main": {"g_app", "g_main"},
-                   "hist": {"g_app", "g_hist"}, "pick": {"g_app", "g_pick"},
-                   "close": {"g_app", "g_close"}}[screen]
-        for grp in ("g_consent", "g_login", "g_app", "g_main", "g_hist", "g_pick", "g_close"):
+                   "hist": {"g_app", "g_hist"}, "pick": {"g_app", "g_pick"}, "dms": {"g_app", "g_close"},
+                   "groups": {"g_app", "g_close"}, "servers": {"g_app", "g_srv"}}[screen]
+        for grp in ("g_consent", "g_login", "g_app", "g_main", "g_hist", "g_pick", "g_close", "g_srv"):
             self.sky.itemconfig(grp, state="normal" if grp in visible else "hidden")
-        self.tab_main.config(fg=TEXT if screen in ("main", "pick") else MUTED)
-        self.tab_hist.config(fg=TEXT if screen == "hist" else MUTED)
-        self.tab_close.config(fg=TEXT if screen == "close" else MUTED)
+        active = "main" if screen == "pick" else screen
+        for key, tab in self.tabs:
+            tab.config(fg=TEXT if key == active else MUTED)
         if screen == "hist":
             self._render_history()
         if screen == "pick":
             self._open_pick()
+        if screen in ("dms", "groups"):
+            self.cl_filter.set("")
+            k = self._ckind()
+            if self.cst[k]["phase"] == "idle":
+                self._close_load(k)
+            self._render_close()
+        if screen == "servers":
+            if self.sv["guilds"] is None and not self.sv["loading"]:
+                self._srv_load()
+            self._render_srv()
         self._relayout()
+
+    APP_SCREENS = ("main", "hist", "pick", "dms", "groups", "servers")
 
     def _relayout(self):
         if self._layout_job is None:
@@ -1718,10 +1893,11 @@ class App(tk.Tk):
 
         # abas (o sublinhado desliza até a aba ativa)
         y += S(18)
-        tb = self.tab_main.place(px, y)
-        self.tab_close.place(sky.bbox(self.tab_main.id)[2] + S(24), y)
-        self.tab_hist.place(sky.bbox(self.tab_close.id)[2] + S(24), y)
-        act = {"hist": self.tab_hist, "close": self.tab_close}.get(self.screen, self.tab_main)
+        tx, tb = px, y
+        for _key, tab in self.tabs:
+            tb = tab.place(tx, y)
+            tx = sky.bbox(tab.id)[2] + S(20)
+        act = dict(self.tabs).get("main" if self.screen == "pick" else self.screen, self.tabs[0][1])
         x1, _y1, x2, _y2 = sky.bbox(act.id)
         self._tab_to = (x1 + S(1), x2 - S(1), tb + S(6))
         if not sky.coords(self.tab_line) or sky.coords(self.tab_line)[2] - sky.coords(self.tab_line)[0] < 2:
@@ -1770,28 +1946,64 @@ class App(tk.Tk):
             win(self.w_log, px + S(12), y, cw - S(24), log_bottom - y)
             panels.append((px, top, px + cw, log_bottom + S(12), S(16)))
 
-        elif self.screen == "close":
+        elif self.screen in ("dms", "groups"):
+            st = self.cst[self._ckind()]
             top = y
+            self.cl_refresh.place(ix + iw, y + P + S(2))
             y = self.cl_title.place(ix, y + P) + S(4)
-            y = self.cl_hint.place(ix, y, iw) + S(12)
-            win(self.w_cl_dms, ix, y, self.cl_dms.winfo_reqwidth(), S(26))
-            win(self.w_cl_groups, ix + self.cl_dms.winfo_reqwidth() + S(18), y, self.cl_groups.winfo_reqwidth(), S(26))
-            y += S(26) + S(2)
-            win(self.w_cl_keep, ix, y, self.cl_keep.winfo_reqwidth(), S(26))
-            y += S(26) + P - S(6)
+            y = self.cl_hint.place(ix, y, iw) + P
             panels.append((px, top, px + cw, y, S(16)))
-            y += gap - S(4)
-            two = self.cphase == "confirmar"
-            sky.itemconfig(self.w_cl_cancel, state="normal" if two else "hidden")
-            bw = S(130) if two else 0
-            if two:
-                win(self.w_cl_cancel, W - px + S(4) - bw, y, bw, S(48))
-            win(self.w_cl_btn, px - S(4), y, cw + S(8) - (bw + S(6) if two else 0), S(48))
-            y += S(48) + gap - S(4)
+            y = self._buttons(y + gap - S(4), self.w_cl_btn, self.w_cl_cancel, st["phase"] == "confirmar",
+                              W, px, cw, win) + gap - S(4)
             top = y
-            y = self.cl_status.place(ix, y + S(14), iw) + S(8)
+            y = self.cl_status.place(ix, y + S(14), iw) + S(10)
+            win(self.w_cl_filter, ix, y, iw, S(46))
+            y += S(46) + S(10)
+            self.cl_all_keep.place(ix, y)
+            y = self.cl_all_go.place(sky.bbox(self.cl_all_keep.id)[2] + S(18), y) + S(6)
             list_bottom = max(y + S(80), bottom - S(12))
             win(self.w_cl_list, px + S(12), y, cw - S(24), list_bottom - y)
+            panels.append((px, top, px + cw, list_bottom + S(12), S(16)))
+
+        elif self.screen == "servers":
+            sv, g = self.sv, self.sv["guild"]
+            top = y
+            if g:
+                self.sv_back.place(ix + iw, y + P + S(2))
+            y = self.sv_title.place(ix, y + P) + S(4)
+            y = self.sv_hint.place(ix, y, iw) + S(10)
+            for k in ("all", "pick", "none"):
+                self._vis(self.w_sv_modes[k], g)
+                if g:
+                    win(self.w_sv_modes[k], ix, y, self.sv_modes[k].winfo_reqwidth(), S(26))
+                    y += S(28)
+            self._vis(self.w_sv_leave, g and sv["mode"] != "none")
+            if g and sv["mode"] != "none":
+                win(self.w_sv_leave, ix, y + S(6), self.sv_leave.winfo_reqwidth(), S(26))
+                y += S(32)
+            y += P - S(10)
+            panels.append((px, top, px + cw, y, S(16)))
+            self._vis(self.w_sv_btn, g)
+            two = bool(g) and sv["lphase"] == "confirmar"
+            if g:
+                y = self._buttons(y + gap - S(4), self.w_sv_btn, self.w_sv_cancel, two, W, px, cw, win) - S(4)
+            else:
+                self._vis(self.w_sv_cancel, False)
+            top = y + gap
+            y = self.sv_status.place(ix, top + S(14), iw) + S(10)
+            picking = not g or sv["mode"] == "pick"
+            self._vis(self.w_sv_filter, picking)
+            if picking:
+                win(self.w_sv_filter, ix, y, iw, S(46))
+                y += S(46) + S(10)
+            links = bool(g) and sv["mode"] == "pick"
+            for item in (self.sv_all_keep.id, self.sv_all_go.id):
+                self._vis(item, links)
+            if links:
+                self.sv_all_keep.place(ix, y)
+                y = self.sv_all_go.place(sky.bbox(self.sv_all_keep.id)[2] + S(18), y) + S(6)
+            list_bottom = max(y + S(80), bottom - S(12))
+            win(self.w_sv_list, px + S(12), y, cw - S(24), list_bottom - y)
             panels.append((px, top, px + cw, list_bottom + S(12), S(16)))
 
         elif self.screen == "pick":
@@ -1826,6 +2038,18 @@ class App(tk.Tk):
 
         sky.set_panels(panels)
 
+    def _vis(self, item, on):
+        self.sky.itemconfig(item, state="normal" if on else "hidden")
+
+    def _buttons(self, y, w_main, w_cancel, two, W, px, cw, win):
+        """Botão principal da largura toda, ou dividido com o Cancelar. Devolve o y de baixo."""
+        self._vis(w_cancel, two)
+        bw = S(130) if two else 0
+        if two:
+            win(w_cancel, W - px + S(4) - bw, y, bw, S(48))
+        win(w_main, px - S(4), y, cw + S(8) - (bw + S(6) if two else 0), S(48))
+        return y + S(48)
+
     # ---------- animações da interface ----------
     def _animate(self):
         try:
@@ -1840,7 +2064,7 @@ class App(tk.Tk):
                     self.num_shown = self.num_target
                 self.number.config(text=str(int(round(self.num_shown))))
             # sublinhado da aba desliza
-            if self._tab_to and self.screen in ("main", "hist", "pick", "close"):
+            if self._tab_to and self.screen in self.APP_SCREENS:
                 c = self.sky.coords(self.tab_line)
                 if c:
                     tx1, tx2, ty = self._tab_to
@@ -1966,10 +2190,16 @@ class App(tk.Tk):
             self.write("Pare a limpeza antes de sair da conta.", YELLOW)
             self.show("main")
             return
-        if self.cphase in ("lendo", "fechando"):
-            self.show("close")
+        if self.closer:
+            self.show("dms" if self.closing_kind == 1 else "groups")
             return
-        self._close_reset()
+        if self.sv["lphase"] == "saindo":
+            self.show("servers")
+            return
+        for st in self.cst.values():
+            st.update(phase="idle", items=[], keep=set(), result={}, msg=None)
+        self.sv.update(guilds=None, loading=False, guild=None, chans=None, keep=set(), lphase="idle", msg=None)
+        self.chosen = self.chosen_guild = None
         forget_token()
         self.session = None
         self.pick = None
@@ -1981,7 +2211,7 @@ class App(tk.Tk):
     # ---------- escolher conversa ----------
     def _typed_id(self):
         if self.chosen and self.channel.get().strip() != self.chosen[0]:
-            self.chosen = None
+            self.chosen = self.chosen_guild = None
             self.h_channel.config(text="Clique em Escolher para ver suas conversas, ou cole o ID.", fg=FAINT)
 
     def _open_pick(self):
@@ -2031,7 +2261,7 @@ class App(tk.Tk):
         t.config(state="disabled")
 
     def _choose(self, cid, name):
-        self.chosen = (cid, name)
+        self.chosen, self.chosen_guild = (cid, name), None
         self.channel.set(cid)
         self.h_channel.config(text=f"Escolhida: {name}", fg=ACCENT_HOVER)
         self.show("main")
@@ -2126,197 +2356,472 @@ class App(tk.Tk):
         self.pick_guild["channels"] = chans
         self._render_pick()
 
-    # ---------- fechar DMs / sair de grupos ----------
-    CLOSE_IDLE_TEXT = "Nada é fechado antes de você conferir a lista e confirmar."
+    # ---------- abas DMs e Grupos ----------
+    def _ckind(self):
+        return 3 if self.screen == "groups" else 1
 
-    def _close_reset(self):
-        """Mudou uma opção (ou cancelou): a lista antiga não vale mais."""
-        if self.cphase in ("lendo", "fechando"):
+    @staticmethod
+    def _plural(n, one, many):
+        return f"{n} {one if n == 1 else many}"
+
+    def _close_load(self, kind):
+        st = self.cst[kind]
+        if st["phase"] in ("lendo", "fechando") or not self.session:
             return
-        self.cphase, self.cplan = "idle", None
-        self.cl_btn.set_label("Ver o que vai fechar", "primary")
-        self.cl_status.config(text=self.CLOSE_IDLE_TEXT, fg=MUTED)
-        self._close_list_clear()
-        self._relayout()
+        st.update(phase="lendo", items=[], keep=set(), result={}, msg=None)
+        self._render_close()
+        tok = self.session["token"]
 
-    def _close_list_clear(self, text=""):
-        t = self.cl_list
-        t.config(state="normal")
-        t.delete("1.0", "end")
-        if text:
-            t.insert("end", text, "empty")
-        t.config(state="disabled")
+        def work():
+            try:
+                chans = [c for c in request("GET", "/users/@me/channels", tok) or [] if c.get("type") == kind]
+                pinned, perr = set(), None
+                try:
+                    pinned = pinned_dm_ids(tok, chans)
+                except Exception as e:
+                    perr = str(e)
+                self.events.put(("close_plan", {"kind": kind, "chans": chans, "pinned": pinned, "perr": perr}))
+            except Exception as e:
+                self.events.put(("close_plan", {"kind": kind, "fail": str(e)}))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _close_plan(self, d):
+        st = self.cst[d["kind"]]
+        if st["phase"] != "lendo":
+            return
+        if d.get("fail"):
+            st.update(phase="idle", msg=(f"Não deu pra ler suas conversas: {d['fail']}", RED))
+            self._render_close()
+            return
+        items = []
+        for c in d["chans"]:
+            names = ", ".join((r.get("global_name") or r.get("username", "?")) for r in c.get("recipients", []))
+            last_id = c.get("last_message_id")
+            items.append({"id": c["id"], "label": c.get("name") or names or "Conversa",
+                          "meta": ("Grupo com " + names if names else "Grupo") if d["kind"] == 3 else
+                          "@" + ", @".join(r.get("username", "?") for r in c.get("recipients", [])),
+                          "last": fmt_date(snowflake_ms(last_id) / 1000, hour=False) if last_id else "",
+                          "order": int(last_id or c["id"]), "protected": is_protected(c),
+                          "pinned": c["id"] in d["pinned"]})
+        items.sort(key=lambda x: -x["order"])
+        st["items"] = items
+        st["keep"] = {x["id"] for x in items if x["protected"] or x["pinned"]}
+        st["phase"] = "pronto"
+        if d["perr"]:
+            st["msg"] = (f"Não deu pra ler quais estão fixadas ({d['perr']}). Marque na mão as que ficam.", YELLOW)
+        self._render_close()
+
+    def _close_go(self, st):
+        return [x for x in st["items"] if x["id"] not in st["keep"]]
+
+    def _close_toggle(self, kind, x):
+        st = self.cst[kind]
+        if st["phase"] not in ("pronto", "confirmar") or x["protected"]:
+            return
+        st["keep"] ^= {x["id"]}
+        st["phase"], st["msg"] = "pronto", None
+        self._render_close()
+
+    def _close_all(self, keep):
+        st = self.cst[self._ckind()]
+        if st["phase"] not in ("pronto", "confirmar"):
+            return
+        q = fold(self.cl_filter.get().strip())    # com busca, vale só para o que aparece
+        shown = {x["id"] for x in st["items"] if not q or q in fold(x["label"] + " " + x["meta"])}
+        if keep:
+            st["keep"] |= shown
+        else:
+            st["keep"] = (st["keep"] - shown) | {x["id"] for x in st["items"] if x["protected"]}
+        st["phase"], st["msg"] = "pronto", None
+        self._render_close()
 
     def _close_cancel(self):
-        if self.cphase == "confirmar":
-            self._close_reset()
+        st = self.cst[self._ckind()]
+        if st["phase"] == "confirmar":
+            st["phase"], st["msg"] = "pronto", None
+            self._render_close()
 
     def _close_action(self):
         if not self.session:
             self.show("login")
             return
-        if self.cphase == "idle":
-            if not (self.cl_dms.value or self.cl_groups.value):
-                self.cl_status.config(text="Marque Fechar as DMs e/ou Sair dos grupos.", fg=RED)
+        kind = self._ckind()
+        st = self.cst[kind]
+        if st["phase"] in ("idle", "feito"):
+            self._close_load(kind)
+        elif st["phase"] == "pronto" and self._close_go(st):
+            st["phase"], st["msg"] = "confirmar", None
+            self._render_close()
+        elif st["phase"] == "confirmar":
+            if self.closer:
+                other = "as DMs" if self.closing_kind == 1 else "dos grupos"
+                st["msg"] = (f"Espere terminar de fechar {other} (ou pare lá) antes de começar aqui.", YELLOW)
+                self._render_close()
                 return
-            self.cphase = "lendo"
-            self.cl_btn.set_label("Lendo suas conversas…", "primary", enabled=False)
-            self.cl_status.config(text="Lendo suas conversas…", fg=YELLOW)
-            self._close_list_clear("Carregando…")
-            self._relayout()
-            tok, opts = self.session["token"], (self.cl_dms.value, self.cl_groups.value, self.cl_keep.value)
-
-            def work():
-                dms_on, groups_on, keep = opts
-                try:
-                    chans = request("GET", "/users/@me/channels", tok) or []
-                    pinned, perr = set(), None
-                    if dms_on and keep:
-                        try:
-                            pinned = pinned_dm_ids(tok, [c for c in chans if c.get("type") == 1])
-                        except DiscordError as e:
-                            perr = str(e)
-                    self.events.put(("close_plan", {"chans": chans, "pinned": pinned, "perr": perr,
-                                                    "dms": dms_on, "groups": groups_on}))
-                except DiscordError as e:
-                    self.events.put(("close_fail", {"text": str(e)}))
-            threading.Thread(target=work, daemon=True).start()
-        elif self.cphase == "confirmar" and self.cplan:
-            items = self.cplan["go"]
-            self.cphase = "fechando"
-            self.cplan["done"] = 0
-            self.cl_btn.set_label("Parar", "danger")
-            self.cl_status.config(text=f"Fechando… 0 de {len(items)}", fg=ACCENT_HOVER)
-            self._relayout()
-            self.closer = Closer(self.session["token"], items, self.events)
+            go = self._close_go(st)
+            st.update(phase="fechando", result={}, msg=None, total=len(go))
+            self.closing_kind = kind
+            self.closer = Closer(self.session["token"], go, self.events)
             self.closer.start()
-        elif self.cphase == "fechando" and self.closer:
+            self._render_close()
+        elif st["phase"] == "fechando" and self.closer:
             self.closer.stop_flag.set()
             self.cl_btn.set_label("Parando…", "danger", enabled=False)
 
-    def _close_fail(self, text):
-        self.cphase = "idle"
-        self.cl_btn.set_label("Ver o que vai fechar", "primary")
-        self.cl_status.config(text=text, fg=RED)
-        self._close_list_clear()
-        self._relayout()
-
-    def _close_plan(self, d):
-        if self.cphase != "lendo":
-            return
-        if d["perr"]:
-            self._close_fail(f"Não deu pra ler quais DMs estão fixadas ({d['perr']}). Para não fechar nenhuma "
-                             "fixada por engano, nada foi feito. Para fechar todas, desmarque Manter as DMs fixadas.")
-            return
-        go, keep, off = [], [], {1: 0, 3: 0}
-        for c in d["chans"]:
-            t = c.get("type")
-            if t not in (1, 3):
-                continue
-            if (t == 1 and not d["dms"]) or (t == 3 and not d["groups"]):
-                off[t] += 1
-                continue
-            names = ", ".join((r.get("global_name") or r.get("username", "?")) for r in c.get("recipients", []))
-            last_id = c.get("last_message_id")
-            item = {"id": c["id"], "type": t, "label": c.get("name") or names or "Conversa",
-                    "meta": "Grupo" if t == 3 else "@" + ", @".join(r.get("username", "?")
-                                                                   for r in c.get("recipients", [])),
-                    "last": fmt_date(snowflake_ms(last_id) / 1000, hour=False) if last_id else "",
-                    "order": int(last_id or c["id"])}
-            if is_protected(c):
-                keep.append(dict(item, why="Protegida"))
-            elif t == 1 and c["id"] in d["pinned"]:
-                keep.append(dict(item, why="Fixada"))
-            else:
-                go.append(item)
-        go.sort(key=lambda x: -x["order"])
-        keep.sort(key=lambda x: -x["order"])
-        notes = []
-        if off[1]:
-            notes.append(f"{off[1]} DM{'s' if off[1] != 1 else ''} fica{'m' if off[1] != 1 else ''} aberta"
-                         f"{'s' if off[1] != 1 else ''} (Fechar as DMs desmarcado).")
-        if off[3]:
-            notes.append(f"Você continua em {off[3]} grupo{'s' if off[3] != 1 else ''} (Sair dos grupos desmarcado).")
-        self.cplan = {"go": go, "keep": keep, "notes": notes, "result": {}}
-        nd, ng = sum(1 for x in go if x["type"] == 1), sum(1 for x in go if x["type"] == 3)
-        if not go:
-            self.cphase = "idle"
-            self.cl_btn.set_label("Ver o que vai fechar", "primary")
-            self.cl_status.config(text="Nada pra fechar com essas opções.", fg=MUTED)
-        else:
-            self.cphase = "confirmar"
-            parts = []
-            if nd:
-                parts.append(f"Fechar {nd} DM{'s' if nd != 1 else ''}")
-            if ng:
-                parts.append(f"sair de {ng} grupo{'s' if ng != 1 else ''}")
-            label = " e ".join(parts)
-            self.cl_btn.set_label(label[:1].upper() + label[1:], "danger")
-            kept = f" {len(keep)} fica{'m' if len(keep) != 1 else ''} aberta{'s' if len(keep) != 1 else ''}." if keep else ""
-            self.cl_status.config(text=f"Confira a lista abaixo e confirme.{kept}", fg=YELLOW)
-        self._render_close()
-        self._relayout()
-
-    def _render_close(self):
-        p = self.cplan
-        t = self.cl_list
-        t.config(state="normal")
-        t.delete("1.0", "end")
-        if p:
-            def row(x, meta, tag="meta"):
-                t.insert("end", x["label"], "name")
-                t.insert("end", "\t" + x["last"], "date")
-                t.insert("end", "\n", "name")
-                t.insert("end", meta + "\n", tag)
-
-            if p["go"]:
-                t.insert("end", "Vão fechar\n", "section")
-            for x in p["go"]:
-                res = p["result"].get(x["id"])
-                if res is None:
-                    row(x, x["meta"] + ("  ·  sair do grupo" if x["type"] == 3 else ""))
-                elif res is True:
-                    row(x, "Você saiu do grupo" if x["type"] == 3 else "Fechada", "ok")
-                else:
-                    row(x, f"Não deu: {res}", "bad")
-            if p["keep"]:
-                t.insert("end", "Ficam abertas\n", "section")
-            for x in p["keep"]:
-                row(x, f"{x['why']}  ·  {x['meta']}")
-            for n in p["notes"]:
-                t.insert("end", n + "\n", "empty")
-        t.config(state="disabled")
-
     def _closed(self, d):
-        p = self.cplan
-        if not p:
-            return
-        p["result"][d["id"]] = True if d["ok"] else d.get("text") or "erro"
-        p["done"] = p.get("done", 0) + 1
-        if self.cphase == "fechando":
-            self.cl_status.config(text=f"Fechando… {p['done']} de {len(p['go'])}", fg=ACCENT_HOVER)
-        self._render_close()
+        st = self.cst.get(self.closing_kind)
+        if st:
+            st["result"][d["id"]] = True if d["ok"] else d.get("text") or "erro"
+            self._render_close()
 
     def _close_done(self, d):
-        self.cphase = "idle"
-        self.closer = None
+        kind, st = self.closing_kind, self.cst.get(self.closing_kind)
+        self.closer, self.closing_kind = None, None
         self.pick = None          # a lista de conversas mudou
-        self.cl_btn.set_label("Ver o que vai fechar", "primary")
-        res = self.cplan["result"] if self.cplan else {}
-        types = {x["id"]: x["type"] for x in (self.cplan or {}).get("go", [])}
-        nd = sum(1 for i, ok in res.items() if ok is True and types.get(i) == 1)
-        ng = sum(1 for i, ok in res.items() if ok is True and types.get(i) == 3)
-        parts = []
-        if nd or not ng:
-            parts.append(f"{nd} DM{'s' if nd != 1 else ''} fechada{'s' if nd != 1 else ''}")
-        if ng:
-            parts.append(f"saiu de {ng} grupo{'s' if ng != 1 else ''}")
-        text = ("Parado: " if d["stopped"] else "Pronto: ") + ", ".join(parts) + "."
+        if not st:
+            return
+        ok = sum(1 for v in st["result"].values() if v is True)
+        if kind == 1:
+            text = self._plural(ok, "DM fechada", "DMs fechadas")
+        else:
+            text = f"saiu de {self._plural(ok, 'grupo', 'grupos')}"
+        text = ("Parado: " if d["stopped"] else "Pronto: ") + text + "."
         if d["failed"]:
-            text += f" {d['failed']} não deu pra fechar."
-        self.cl_status.config(text=text, fg=YELLOW if d["stopped"] or d["failed"] else GREEN)
-        self.write(text.replace(":", " (fechar DMs):", 1), MUTED)
+            text += f" {d['failed']} não deu."
+        st["phase"] = "feito"
+        st["msg"] = (text, YELLOW if d["stopped"] or d["failed"] else GREEN)
+        self.write(text.replace(":", " (DMs):" if kind == 1 else " (grupos):", 1), MUTED)
         self._render_close()
+
+    def _render_close(self):
+        if self.screen not in ("dms", "groups"):
+            return
+        kind = self._ckind()
+        st, ph = self.cst[kind], self.cst[kind]["phase"]
+        dm = kind == 1
+        go, keep = self._close_go(st), [x for x in st["items"] if x["id"] in st["keep"]]
+        ng = len(go)
+        self.cl_title.config(text="Fechar DMs" if dm else "Sair de grupos")
+        self.cl_hint.config(text="Clique numa conversa pra escolher se ela fica ou fecha. Não apaga nenhuma "
+                                 "mensagem, e uma DM fechada volta sozinha quando alguém te manda mensagem."
+                            if dm else
+                            "Clique num grupo pra escolher se você fica ou sai. Não apaga mensagens, mas depois "
+                            "de sair você só volta se alguém te adicionar de novo.")
+        self.cl_all_keep.config(text="Manter todas" if dm else "Ficar em todos")
+        self.cl_all_go.config(text="Fechar todas" if dm else "Sair de todos")
+        busy = ph in ("lendo", "fechando")
+        self.cl_refresh.config(text="" if busy else "Atualizar lista")
+        what = self._plural(ng, "DM", "DMs") if dm else self._plural(ng, "grupo", "grupos")
+        verb = "Fechar" if dm else "Sair de"
+        b = self.cl_btn
+        if ph == "idle":
+            b.set_label("Carregar a lista", "primary")
+        elif ph == "lendo":
+            b.set_label("Lendo suas conversas…", "primary", enabled=False)
+        elif ph == "pronto":
+            b.set_label(f"{verb} {what}" if ng else ("Nenhuma marcada pra fechar" if dm else
+                                                    "Nenhum marcado pra sair"), "primary", enabled=bool(ng))
+        elif ph == "confirmar":
+            b.set_label(f"Confirmar: {verb.lower()} {what}", "danger")
+        elif ph == "fechando":
+            b.set_label("Parar", "danger")
+        else:
+            b.set_label("Atualizar lista", "primary")
+        if st["msg"]:
+            msg, color = st["msg"]
+        elif ph == "lendo":
+            msg, color = "Lendo suas conversas…", YELLOW
+        elif ph == "pronto":
+            if dm:
+                msg = (f"{self._plural(ng, 'vai fechar', 'vão fechar')}, "
+                       f"{self._plural(len(keep), 'fica aberta', 'ficam abertas')}. "
+                       "As fixadas já vêm marcadas pra ficar.")
+            else:
+                msg = f"Você sai de {self._plural(ng, 'grupo', 'grupos')} e fica em {len(keep)}."
+            color = MUTED
+        elif ph == "confirmar":
+            msg, color = ("Confira a lista: as marcadas com Fecha saem da sua lista." if dm else
+                          "Confira a lista: você sai dos marcados com Sai."), YELLOW
+        elif ph == "fechando":
+            msg, color = f"{'Fechando' if dm else 'Saindo'}… {len(st['result'])} de {st.get('total', ng)}", ACCENT_HOVER
+        else:
+            msg, color = "", MUTED
+        self.cl_status.config(text=msg, fg=color)
+
+        t = self.cl_list
+        y = self._rows_begin(t)
+        q = fold(self.cl_filter.get().strip())
+        n = 0
+        if ph == "lendo":
+            t.insert("end", "Carregando…", "empty")
+        for x in st["items"]:
+            if q and q not in fold(x["label"] + " " + x["meta"]):
+                continue
+            meta = x["meta"] + ("  ·  fixada" if x["pinned"] else "")
+            res = st["result"].get(x["id"])
+            if x["protected"]:
+                right, rt, meta = "Protegida", "fixed", "Protegida, sempre fica  ·  " + x["meta"]
+            elif x["id"] in st["keep"]:
+                right, rt = "Fica", "keep"
+            else:
+                right, rt = ("Fecha" if dm else "Sai"), "go"
+            mt = "meta"
+            if res is True:
+                right, rt, meta, mt = ("Fechada" if dm else "Saiu"), "keep", ("Fechada" if dm else "Você saiu"), "ok"
+            elif res is not None:
+                right, rt, meta, mt = "Erro", "go", f"Não deu: {res}", "bad"
+            self._row(t, n, x["label"], f"{right}   {x['last']}" if x["last"] else right, rt, meta, mt,
+                      on_click=(lambda x=x: self._close_toggle(kind, x)))
+            n += 1
+        if not n and ph not in ("lendo", "idle"):
+            t.insert("end", "Nada encontrado com esse nome." if q else
+                     ("Nenhuma DM aberta." if dm else "Você não está em nenhum grupo."), "empty")
+        self._rows_end(t, y)
+        self._relayout()
+
+    # ---------- aba Servidores ----------
+    def _srv_load(self):
+        self.sv.update(loading=True, msg=None)
+        tok = self.session["token"]
+
+        def work():
+            try:
+                self.events.put(("srv_data", {"guilds": request("GET", "/users/@me/guilds", tok) or []}))
+            except Exception as e:
+                self.events.put(("srv_data", {"fail": str(e)}))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _srv_data(self, d):
+        sv = self.sv
+        sv["loading"] = False
+        if d.get("fail"):
+            sv["msg"] = (f"Não deu pra carregar seus servidores: {d['fail']}", RED)
+        else:
+            sv["guilds"] = sorted(d["guilds"], key=lambda g: fold(g.get("name", "")))
+        self._render_srv()
+
+    def _srv_open(self, g):
+        self.sv.update(guild=g, chans=None, keep=set(), lphase="idle", msg=None)
+        self.sv_filter.set("")
+        self.sv_leave.set(not g.get("owner"))
+        self._srv_mode("all")
+        tok = self.session["token"]
+
+        def work():
+            try:
+                chans = request("GET", f"/guilds/{g['id']}/channels", tok) or []
+                self.events.put(("srv_chans", {"guild_id": g["id"], "channels": chans}))
+            except Exception as e:
+                self.events.put(("srv_chans", {"guild_id": g["id"], "fail": str(e)}))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _srv_chans(self, d):
+        sv = self.sv
+        if not sv["guild"] or sv["guild"]["id"] != d["guild_id"]:
+            return
+        if d.get("fail"):
+            sv["chans"] = []
+            sv["msg"] = (f"Não deu pra carregar os canais: {d['fail']}", RED)
+        else:
+            cats = {c["id"]: c for c in d["channels"] if c.get("type") == 4}
+            chans = [dict(c, cat=cats.get(c.get("parent_id"), {}).get("name", "")) for c in d["channels"]
+                     if c.get("type") in (0, 2, 5, 13, 15, 16)]
+            chans.sort(key=lambda c: (cats.get(c.get("parent_id"), {}).get("position", -1),
+                                      c.get("type") in (2, 13), c.get("position", 0)))
+            sv["chans"] = chans
+        self._render_srv()
+
+    def _srv_back(self):
+        if self.sv["lphase"] == "saindo":
+            return
+        self.sv.update(guild=None, chans=None, keep=set(), lphase="idle", msg=None)
+        self.sv_filter.set("")
+        self._render_srv()
+
+    def _srv_mode(self, mode):
+        self.sv["mode"], self.sv["lphase"], self.sv["msg"] = mode, "idle", None
+        for k, c in self.sv_modes.items():
+            c.set(k == mode)
+        self._render_srv()
+
+    def _srv_toggle(self, c):
+        self.sv["keep"] ^= {c["id"]}
+        self.sv["msg"] = None
+        self._render_srv()
+
+    def _srv_all(self, keep):
+        chans = self.sv["chans"] or []
+        q = fold(self.sv_filter.get().strip())
+        shown = {c["id"] for c in chans if not q or q in fold(c["name"] + " " + c["cat"])}
+        self.sv["keep"] = (self.sv["keep"] | shown) if keep else (self.sv["keep"] - shown)
+        self.sv["msg"] = None
+        self._render_srv()
+
+    def _srv_cancel(self):
+        if self.sv["lphase"] == "confirmar":
+            self.sv["lphase"] = "idle"
+            self._render_srv()
+
+    def _srv_action(self):
+        sv, g = self.sv, self.sv["guild"]
+        if not g or not self.session:
+            return
+        if sv["mode"] == "none":
+            if g.get("owner"):
+                sv["msg"] = ("Você é o dono desse servidor: o Discord não deixa o dono sair. "
+                             "Passe a posse ou apague o servidor pelo Discord.", RED)
+            elif sv["lphase"] == "idle":
+                sv["lphase"] = "confirmar"
+            elif sv["lphase"] == "confirmar":
+                sv["lphase"] = "saindo"
+                self._srv_leave(g)
+            self._render_srv()
+            return
+        if self.phase != "idle":
+            sv["msg"] = ("Já tem uma limpeza rodando na aba Apagar. Espere terminar ou pare ela antes.", YELLOW)
+            self._render_srv()
+            return
+        if sv["mode"] == "pick" and sv["chans"] is None:
+            return
+        keep = sorted(sv["keep"]) if sv["mode"] == "pick" else []
+        leave = self.sv_leave.value and not g.get("owner")
+        self.chosen_guild = {"id": g["id"], "name": g["name"], "keep": keep, "leave": leave}
+        self.chosen = (g["id"], g["name"])
+        self.channel.set(g["id"])
+        self.h_channel.config(text=self._guild_desc(self.chosen_guild), fg=ACCENT_HOVER)
+        self.show("main")
+        self.start()
+
+    def _guild_desc(self, cg):
+        n = len(cg.get("keep") or [])
+        text = f"Servidor: {cg['name']}, " + (f"menos {self._plural(n, 'canal', 'canais')}" if n else
+                                             "todos os canais")
+        return text + (". Sai do servidor no final." if cg.get("leave") else ".")
+
+    def _srv_leave(self, g):
+        tok = self.session["token"]
+
+        def work():
+            try:
+                request("DELETE", f"/users/@me/guilds/{g['id']}", tok, data={"lurking": False})
+                self.events.put(("left", {"id": g["id"], "name": g["name"], "ok": True}))
+            except Exception as e:
+                self.events.put(("left", {"id": g["id"], "name": g["name"], "ok": False, "text": str(e)}))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _left(self, d):
+        sv = self.sv
+        self.pick = None
+        here = sv["guild"] and sv["guild"]["id"] == d["id"]
+        if d["ok"]:
+            text = f"Você saiu do servidor {d['name']}."
+            self.write(text, GREEN)
+            if sv["guilds"]:
+                sv["guilds"] = [g for g in sv["guilds"] if g["id"] != d["id"]]
+            if here:
+                sv.update(guild=None, chans=None, keep=set())
+                self.sv_filter.set("")
+            sv.update(lphase="idle", msg=(text, GREEN))
+        else:
+            text = f"Não deu pra sair do servidor {d['name']}: {d.get('text')}"
+            self.write(text, RED)
+            sv.update(lphase="idle", msg=(text, RED))
+        self._render_srv()
+
+    def _render_srv(self):
+        if self.screen != "servers":
+            return
+        sv, g = self.sv, self.sv["guild"]
+        mode = sv["mode"]
+        t = self.sv_list
+        y = self._rows_begin(t)
+        q = fold(self.sv_filter.get().strip())
+        msg = color = None
+        if not g:
+            self.sv_title.config(text="Sair de servidores")
+            self.sv_hint.config(text="Escolha o servidor. Lá dentro dá pra apagar suas mensagens do servidor todo "
+                                     "(ou deixar de fora os canais que você marcar) e depois sair.")
+            self.sv_back.config(text="")
+            if sv["loading"] or sv["guilds"] is None:
+                t.insert("end", "Carregando seus servidores…" if sv["loading"] else "", "empty")
+            else:
+                n = 0
+                for gg in sv["guilds"]:
+                    if q and q not in fold(gg.get("name", "")):
+                        continue
+                    self._row(t, n, gg["name"], "›", "date", "Você é o dono" if gg.get("owner") else "Abrir",
+                              on_click=lambda gg=gg: self._srv_open(gg))
+                    n += 1
+                if not n:
+                    t.insert("end", "Nada encontrado com esse nome." if q else "Você não está em nenhum servidor.",
+                             "empty")
+                msg, color = f"Você está em {self._plural(len(sv['guilds']), 'servidor', 'servidores')}.", MUTED
+        else:
+            self.sv_title.config(text=g["name"])
+            self.sv_back.config(text="" if sv["lphase"] == "saindo" else "Todos os servidores")
+            self.sv_hint.config(text="Você é o dono: dá pra apagar suas mensagens, mas o Discord não deixa o dono "
+                                     "sair do servidor." if g.get("owner") else
+                                "A limpeza roda na aba Apagar, com prévia e confirmação, do jeito de sempre. "
+                                "Só sai do servidor se apagar tudo até o fim.")
+            chans = sv["chans"]
+            keep = sv["keep"]
+            leave = self.sv_leave.value and not g.get("owner")
+            if mode == "none":
+                if sv["lphase"] == "confirmar":
+                    self.sv_btn.set_label(f"Confirmar: sair de {g['name'][:28]}", "danger")
+                    msg, color = "Nenhuma mensagem vai ser apagada. Depois de sair, só volta com convite.", YELLOW
+                elif sv["lphase"] == "saindo":
+                    self.sv_btn.set_label("Saindo…", "danger", enabled=False)
+                else:
+                    self.sv_btn.set_label("Sair do servidor", "danger", enabled=not g.get("owner"))
+                    msg, color = "Suas mensagens continuam lá. Só sai do servidor.", MUTED
+                t.insert("end", "Nada é apagado nesse modo.", "empty")
+            else:
+                busy = self.phase != "idle"
+                ids = {c["id"] for c in chans or []}
+                go_n = len(ids - keep)
+                if mode == "pick":
+                    label = (f"Apagar em {self._plural(go_n, 'canal', 'canais')}" if chans is not None
+                             else "Carregando os canais…")
+                else:
+                    label = "Apagar minhas mensagens"
+                self.sv_btn.set_label(label + (" e sair" if leave else ""), "primary",
+                                      enabled=not busy and (mode == "all" or go_n > 0))
+                if busy:
+                    msg, color = "Tem uma limpeza rodando na aba Apagar. Espere terminar.", YELLOW
+                elif mode == "all":
+                    msg, color = ("Apaga as suas mensagens de todos os canais e tópicos do servidor. "
+                                  "Você vê quantas são antes de confirmar."), MUTED
+                elif chans is not None:
+                    msg, color = (f"Clique num canal pra deixar ele de fora. "
+                                  f"{self._plural(len(keep & ids), 'fica', 'ficam')} de fora, "
+                                  f"{self._plural(go_n, 'vai ser limpo', 'vão ser limpos')}."), MUTED
+                if mode == "all":
+                    t.insert("end", "Todos os canais vão ser limpos. Para deixar algum de fora, marque "
+                                    "“Escolher os canais que NÃO vão ser limpos”.", "empty")
+                elif chans is None:
+                    t.insert("end", "Carregando os canais…", "empty")
+                else:
+                    n, cat = 0, None
+                    for c in chans:
+                        if q and q not in fold(c["name"] + " " + c["cat"]):
+                            continue
+                        if c["cat"] != cat:
+                            cat = c["cat"]
+                            t.insert("end", (cat or "Sem categoria") + "\n", "section")
+                        kept = c["id"] in keep
+                        voice = c.get("type") in (2, 13)
+                        self._row(t, n, ("🔊 " if voice else "#") + c["name"], "Fica" if kept else "Limpa",
+                                  "keep" if kept else "go",
+                                  "Fica de fora, nada é apagado aqui" if kept else "Suas mensagens aqui vão ser apagadas",
+                                  on_click=lambda c=c: self._srv_toggle(c))
+                        n += 1
+                    if not n:
+                        t.insert("end", "Nada encontrado com esse nome." if q else "Nenhum canal.", "empty")
+        if sv["msg"]:
+            msg, color = sv["msg"]
+        self.sv_status.config(text=msg or "", fg=color or MUTED)
+        self._rows_end(t, y)
         self._relayout()
 
     # ---------- histórico ----------
@@ -2399,7 +2904,13 @@ class App(tk.Tk):
             return
         self.chosen = (r["channel_id"], r.get("name") or r["channel_id"])
         self.channel.set(r["channel_id"])
-        self.h_channel.config(text=f"Escolhida: {self.chosen[1]}", fg=ACCENT_HOVER)
+        if r.get("guild"):
+            self.chosen_guild = {"id": r["channel_id"], "name": self.chosen[1], "keep": r.get("keep") or [],
+                                 "leave": bool(r.get("leave"))}
+            self.h_channel.config(text=self._guild_desc(self.chosen_guild), fg=ACCENT_HOVER)
+        else:
+            self.chosen_guild = None
+            self.h_channel.config(text=f"Escolhida: {self.chosen[1]}", fg=ACCENT_HOVER)
         left = (r["limit"] - r.get("deleted", 0)) if r.get("limit") else None
         self.limit.set(str(left) if left and left > 0 else "")
         self.until.set(r.get("until") or "")
@@ -2525,12 +3036,18 @@ class App(tk.Tk):
         self.set_status("Procurando…", YELLOW)
         self._set_phase("procurando")
         user = self.session["user"]
+        cg = self.chosen_guild if self.chosen_guild and self.chosen_guild["id"] == ch else None
         self.run = {"started": time.time(), "finished": None, "channel_id": ch,
                     "name": self.chosen[1] if self.chosen and self.chosen[0] == ch else ch, "kind": "",
                     "account": f"@{user['username']}", "limit": limit, "until": until_s or None,
                     "deleted": 0, "skipped": 0, "status": "rodando", "messages": []}
         self.delay_used = self.delay.value
-        self.worker = Worker(self.session["token"], ch, self.delay.value, self.events, limit, until_ms)
+        if cg:
+            self.run.update(guild=True, kind="Servidor", keep=list(cg["keep"]), leave=cg["leave"])
+            self.worker = GuildWorker(self.session["token"], ch, cg["name"], cg["keep"], self.delay.value,
+                                      self.events, limit, until_ms)
+        else:
+            self.worker = Worker(self.session["token"], ch, self.delay.value, self.events, limit, until_ms)
         self.worker.start()
 
     def stop(self):
@@ -2606,8 +3123,9 @@ class App(tk.Tk):
                        "apaga as suas mensagens enquanto acha.", YELLOW)
         self.set_status("Confirme para apagar", YELLOW)
 
-    def finish(self, text, color, kind):
+    def finish(self, text, color, kind, complete=False):
         self._set_phase("idle")
+        r = self.run
         if self.update_pending:
             self.after(300, lambda: self.write(
                 f"Reabrindo em 10 s na versão {self.update_pending['versao']}…", GREEN))
@@ -2639,6 +3157,16 @@ class App(tk.Tk):
             self.run = None
         if self.screen == "hist":
             self._render_history()
+        if r and r.get("guild") and r.get("leave"):     # limpeza de servidor que pediu pra sair no final
+            g = {"id": r["channel_id"], "name": r.get("name") or r["channel_id"]}
+            if complete and self.session:
+                self.write(f"A limpeza do servidor terminou. Saindo de {g['name']}…", MUTED)
+                self.sv["lphase"] = "saindo"
+                self._srv_leave(g)
+            elif kind not in ("cancelado", "erro"):
+                self.write("Não saí do servidor porque a limpeza não foi até o fim (parou ou bateu na Quantidade). "
+                           "Quando apagar tudo, dá pra sair pela aba Servidores.", YELLOW)
+        self._render_srv()
 
     # ---------- atualização ----------
     UPDATE_EVERY_MS = 10 * 60 * 1000   # com o app aberto, procura de novo a cada 10 minutos
@@ -2664,7 +3192,7 @@ class App(tk.Tk):
 
     def _can_restart(self):
         """Só reabre parado: nunca no meio de uma limpeza nem com o token digitado pela metade."""
-        if self.phase != "idle" or self.cphase in ("lendo", "fechando"):
+        if self.phase != "idle" or self.closer or self.sv["lphase"] == "saindo":
             return False
         if self.screen == "login" and self.lg_token.get().strip():
             return False
@@ -2740,7 +3268,7 @@ class App(tk.Tk):
                     self._update_eta()
                 elif kind == "done":
                     r = d.get("result", "ok")
-                    self.finish(d["text"], GREEN if r == "ok" else MUTED, r)
+                    self.finish(d["text"], GREEN if r == "ok" else MUTED, r, d.get("complete", False))
                 elif kind == "error":
                     self.finish(d["text"], RED, "erro")
                 elif kind == "login_ok":
@@ -2761,8 +3289,12 @@ class App(tk.Tk):
                     self._updated(d)
                 elif kind == "close_plan":
                     self._close_plan(d)
-                elif kind == "close_fail":
-                    self._close_fail(d["text"])
+                elif kind == "srv_data":
+                    self._srv_data(d)
+                elif kind == "srv_chans":
+                    self._srv_chans(d)
+                elif kind == "left":
+                    self._left(d)
                 elif kind == "closed":
                     self._closed(d)
                 elif kind == "close_done":
