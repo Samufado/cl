@@ -1,7 +1,7 @@
 {
-  "versao": "2.2.0",
-  "arquivo": "versoes/CL-2.2.0.pyw",
-  "sha256": "03fc833b0ff4293d4a8cb6c5a98f16dffd96f81a4b5c425601c69f672618a1e8",
-  "novidades": "Abas novas DMs, Grupos e Servidores: escolha na lista quais DMs ficam e de quais grupos sair; em Servidores, apague suas mensagens do servidor todo (ou deixe canais de fora) e saia no final",
-  "data": "2026-12-07"
+  "versao": "2.3.0",
+  "arquivo": "versoes/CL-2.3.0.pyw",
+  "sha256": "474f66e269753cfdcb2a7cc855406cb0a20229c75d9f83ecb33dadc8e14816f7",
+  "novidades": "Servidores: novo modo \"VÃ¡rios de uma vez\" pra limpar suas mensagens e sair de vÃ¡rios servidores numa fila, marcando sÃ³ os que ficam",
+  "data": "2026-12-08"
 }

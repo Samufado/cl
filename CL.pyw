@@ -135,7 +135,7 @@ def yield_wait(seconds):
 
 # ---------- worker ----------
 # ---------- versão e atualização automática ----------
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.3.0"
 # onde ficam as versões novas (repositório público no GitHub). Vazio = não procura atualização.
 UPDATE_BASE = "https://raw.githubusercontent.com/Samufado/cl/main/"
 
@@ -1473,7 +1473,12 @@ class App(tk.Tk):
         self.closing_kind = None
         # aba Servidores
         self.sv = {"guilds": None, "loading": False, "guild": None, "chans": None, "keep": set(),
-                   "mode": "all", "lphase": "idle", "msg": None}
+                   "mode": "all", "lphase": "idle", "msg": None,
+                   # modo em massa: mass liga, mkeep = servidores que ficam, bphase idle → confirmar → rodando
+                   "mass": False, "mkeep": set(), "bphase": "idle", "bres": {}}
+        self.batch = None          # fila de servidores pra limpar e sair (None = sem fila)
+        self.batch_cur = None
+        self.batch_total = 0
         self.chosen_guild = None   # servidor escolhido para limpar na aba Apagar
         self.total = 0
         self.session = None
@@ -1742,6 +1747,8 @@ class App(tk.Tk):
         self.sv_title = T("Sair de servidores", TEXT, F_LABEL, group=g)
         self.sv_back = T("Todos os servidores", MUTED, F_SMALL_B, "ne", group=g)
         self._link(self.sv_back, self._srv_back)
+        self.sv_mass = T("Vários de uma vez", ACCENT_HOVER, F_SMALL_B, "ne", group=g)
+        self._link(self.sv_mass, self._srv_mass, hover=TEXT)
         self.sv_hint = T("", FAINT, F_SMALL, wrap=True, group=g)
         self.sv_modes = {
             "all": Check(sky, "Apagar minhas mensagens do servidor todo", True,
@@ -1968,8 +1975,11 @@ class App(tk.Tk):
         elif self.screen == "servers":
             sv, g = self.sv, self.sv["guild"]
             top = y
+            mass = not g and sv["mass"]
             if g:
                 self.sv_back.place(ix + iw, y + P + S(2))
+            else:
+                self.sv_mass.place(ix + iw, y + P + S(2))
             y = self.sv_title.place(ix, y + P) + S(4)
             y = self.sv_hint.place(ix, y, iw) + S(10)
             for k in ("all", "pick", "none"):
@@ -1983,9 +1993,9 @@ class App(tk.Tk):
                 y += S(32)
             y += P - S(10)
             panels.append((px, top, px + cw, y, S(16)))
-            self._vis(self.w_sv_btn, g)
-            two = bool(g) and sv["lphase"] == "confirmar"
-            if g:
+            self._vis(self.w_sv_btn, g or mass)
+            two = (bool(g) and sv["lphase"] == "confirmar") or (mass and sv["bphase"] == "confirmar")
+            if g or mass:
                 y = self._buttons(y + gap - S(4), self.w_sv_btn, self.w_sv_cancel, two, W, px, cw, win) - S(4)
             else:
                 self._vis(self.w_sv_cancel, False)
@@ -1996,7 +2006,7 @@ class App(tk.Tk):
             if picking:
                 win(self.w_sv_filter, ix, y, iw, S(46))
                 y += S(46) + S(10)
-            links = bool(g) and sv["mode"] == "pick"
+            links = (bool(g) and sv["mode"] == "pick") or (mass and sv["bphase"] != "rodando")
             for item in (self.sv_all_keep.id, self.sv_all_go.id):
                 self._vis(item, links)
             if links:
@@ -2193,7 +2203,7 @@ class App(tk.Tk):
         if self.closer:
             self.show("dms" if self.closing_kind == 1 else "groups")
             return
-        if self.sv["lphase"] == "saindo":
+        if self.sv["lphase"] == "saindo" or self.batch is not None:
             self.show("servers")
             return
         for st in self.cst.values():
@@ -2650,6 +2660,9 @@ class App(tk.Tk):
         self._render_srv()
 
     def _srv_all(self, keep):
+        if not self.sv["guild"]:
+            self._mass_all(keep)
+            return
         chans = self.sv["chans"] or []
         q = fold(self.sv_filter.get().strip())
         shown = {c["id"] for c in chans if not q or q in fold(c["name"] + " " + c["cat"])}
@@ -2658,13 +2671,25 @@ class App(tk.Tk):
         self._render_srv()
 
     def _srv_cancel(self):
+        if not self.sv["guild"]:
+            if self.sv["bphase"] == "confirmar":
+                self.sv["bphase"] = "idle"
+                self._render_srv()
+            return
         if self.sv["lphase"] == "confirmar":
             self.sv["lphase"] = "idle"
             self._render_srv()
 
     def _srv_action(self):
         sv, g = self.sv, self.sv["guild"]
+        if not g and sv["mass"] and self.session:
+            self._mass_action()
+            return
         if not g or not self.session:
+            return
+        if self.batch is not None:
+            sv["msg"] = ("Tem uma limpeza em massa rodando. Espere terminar ou pare ela antes.", YELLOW)
+            self._render_srv()
             return
         if sv["mode"] == "none":
             if g.get("owner"):
@@ -2692,6 +2717,108 @@ class App(tk.Tk):
         self.show("main")
         self.start()
 
+    # --- vários servidores de uma vez: limpa e sai de todos, menos os marcados pra ficar ---
+    def _srv_mass(self):
+        sv = self.sv
+        if sv["guild"] or sv["bphase"] == "rodando":
+            return
+        sv["mass"] = not sv["mass"]
+        sv.update(bphase="idle", bres={}, msg=None)
+        sv["mkeep"] = {g["id"] for g in sv["guilds"] or [] if g.get("owner")}
+        self._render_srv()
+
+    def _mass_go(self):
+        return [g for g in self.sv["guilds"] or [] if g["id"] not in self.sv["mkeep"] and not g.get("owner")]
+
+    def _mass_toggle(self, g):
+        sv = self.sv
+        if sv["bphase"] == "rodando" or g.get("owner"):
+            return
+        sv["mkeep"] ^= {g["id"]}
+        sv.update(bphase="idle", msg=None)
+        self._render_srv()
+
+    def _mass_all(self, keep):
+        sv = self.sv
+        if not sv["mass"] or sv["bphase"] == "rodando":
+            return
+        q = fold(self.sv_filter.get().strip())
+        shown = {g["id"] for g in sv["guilds"] or [] if not q or q in fold(g.get("name", ""))}
+        owners = {g["id"] for g in sv["guilds"] or [] if g.get("owner")}
+        sv["mkeep"] = (sv["mkeep"] | shown) if keep else ((sv["mkeep"] - shown) | owners)
+        sv.update(bphase="idle", msg=None)
+        self._render_srv()
+
+    def _mass_action(self):
+        sv = self.sv
+        if sv["bphase"] == "rodando":
+            self.batch = []                 # não pega o próximo
+            if self.worker and self.phase != "idle":
+                self.stop()
+            else:
+                self._mass_end(stopped=True)
+            return
+        go = self._mass_go()
+        if not go:
+            return
+        if self.phase != "idle" or self.closer:
+            sv["msg"] = ("Já tem uma limpeza rodando. Espere terminar ou pare ela antes.", YELLOW)
+        elif sv["bphase"] == "idle":
+            sv.update(bphase="confirmar", msg=None)
+        elif sv["bphase"] == "confirmar":
+            sv.update(bphase="rodando", bres={}, msg=None)
+            self.batch = list(go)
+            self.batch_total = len(go)
+            self.write(f"Limpeza em massa: {self._plural(len(go), 'servidor', 'servidores')} pra limpar e sair.", TEXT)
+            self._mass_next()
+            return
+        self._render_srv()
+
+    def _mass_next(self):
+        if self.batch is None:
+            return
+        if not self.batch or not self.session:
+            self._mass_end(stopped=False)
+            return
+        g = self.batch.pop(0)
+        self.batch_cur = g
+        self.sv["bres"][g["id"]] = "limpando"
+        self.chosen_guild = {"id": g["id"], "name": g["name"], "keep": [], "leave": True}
+        self.chosen = (g["id"], g["name"])
+        self.channel.set(g["id"])
+        self.limit.set("")          # em massa é sempre tudo: senão não sai do servidor
+        self.until.set("")
+        self.h_channel.config(text=self._guild_desc(self.chosen_guild), fg=ACCENT_HOVER)
+        n = self.batch_total - len(self.batch)
+        self.write(f"[{n}/{self.batch_total}] {g['name']}", ACCENT_HOVER)
+        self.start()
+        self._render_srv()
+
+    def _mass_after(self, g, result):
+        """Fim de um servidor da fila: guarda o resultado e vai pro próximo."""
+        if self.batch is None or not self.batch_cur or self.batch_cur["id"] != g["id"]:
+            return
+        self.sv["bres"][g["id"]] = result
+        self.batch_cur = None
+        self._render_srv()
+        self.after(1500, self._mass_next)
+
+    def _mass_end(self, stopped):
+        sv = self.sv
+        cur = self.batch_cur
+        if cur and sv["bres"].get(cur["id"]) == "limpando":
+            sv["bres"][cur["id"]] = "parado"
+        left = sum(1 for v in sv["bres"].values() if v == "saiu")
+        text = ("Parado: " if stopped else "Pronto: ") + f"saiu de {self._plural(left, 'servidor', 'servidores')}."
+        bad = sum(1 for v in sv["bres"].values() if v not in ("saiu", "parado"))
+        if bad:
+            text += f" {bad} não deu (veja na lista)."
+        self.batch, self.batch_cur = None, None
+        self.pick = None
+        sv.update(bphase="idle", msg=(text, YELLOW if stopped or bad else GREEN))
+        self.write(text.replace(":", " (em massa):", 1), GREEN if not (stopped or bad) else YELLOW)
+        self._render_srv()
+
     def _guild_desc(self, cg):
         n = len(cg.get("keep") or [])
         text = f"Servidor: {cg['name']}, " + (f"menos {self._plural(n, 'canal', 'canais')}" if n else
@@ -2712,6 +2839,18 @@ class App(tk.Tk):
     def _left(self, d):
         sv = self.sv
         self.pick = None
+        if self.batch is not None and self.batch_cur and self.batch_cur["id"] == d["id"]:
+            if d["ok"]:
+                self.write(f"Você saiu do servidor {d['name']}.", GREEN)
+                if sv["guilds"]:
+                    sv["guilds"] = [g for g in sv["guilds"] if g["id"] != d["id"]]
+                sv["bres"][d["id"]] = "saiu"
+                self.sv["mkeep"].discard(d["id"])
+            else:
+                self.write(f"Não deu pra sair do servidor {d['name']}: {d.get('text')}", RED)
+            sv["lphase"] = "idle"
+            self._mass_after(self.batch_cur, "saiu" if d["ok"] else f"Limpou, mas não saiu: {d.get('text')}")
+            return
         here = sv["guild"] and sv["guild"]["id"] == d["id"]
         if d["ok"]:
             text = f"Você saiu do servidor {d['name']}."
@@ -2737,7 +2876,15 @@ class App(tk.Tk):
         y = self._rows_begin(t)
         q = fold(self.sv_filter.get().strip())
         msg = color = None
-        if not g:
+        mass = not g and sv["mass"]
+        self.sv_mass.config(text="" if g or sv["bphase"] == "rodando" else
+                            ("Um por vez" if mass else "Vários de uma vez"))
+        self.sv_all_keep.config(text="Ficar em todos" if mass else "Manter todos")
+        self.sv_all_go.config(text="Sair de todos" if mass else "Limpar todos")
+        if mass:
+            self._render_mass(t, q)
+            msg, color = self._mass_status()
+        elif not g:
             self.sv_title.config(text="Sair de servidores")
             self.sv_hint.config(text="Escolha o servidor. Lá dentro dá pra apagar suas mensagens do servidor todo "
                                      "(ou deixar de fora os canais que você marcar) e depois sair.")
@@ -2823,6 +2970,60 @@ class App(tk.Tk):
         self.sv_status.config(text=msg or "", fg=color or MUTED)
         self._rows_end(t, y)
         self._relayout()
+
+    def _mass_status(self):
+        sv = self.sv
+        go = self._mass_go()
+        ng, nk = len(go), len(sv["guilds"] or []) - len(go)
+        b = self.sv_btn
+        what = self._plural(ng, "servidor", "servidores")
+        if sv["bphase"] == "rodando":
+            b.set_label("Parar", "danger")
+            done = self.batch_total - len(self.batch or []) - (1 if self.batch_cur else 0)
+            cur = self.batch_cur["name"] if self.batch_cur else "…"
+            return (f"Servidor {min(done + 1, self.batch_total)} de {self.batch_total}: {cur}. "
+                    "O andamento aparece na aba Apagar."), ACCENT_HOVER
+        if sv["bphase"] == "confirmar":
+            b.set_label(f"Confirmar: limpar e sair de {what}", "danger")
+            return ("Em cada um, TODAS as suas mensagens são apagadas e depois você sai, sem perguntar de novo. "
+                    "Não dá pra desfazer, e muita mensagem num dia aumenta o risco de ban."), YELLOW
+        b.set_label(f"Limpar e sair de {what}" if ng else "Nenhum marcado pra sair", "danger" if ng else "primary",
+                    enabled=bool(ng) and sv["guilds"] is not None)
+        if sv["guilds"] is None:
+            return "Carregando seus servidores…", YELLOW
+        return f"Você sai de {what} e fica em {nk}.", MUTED
+
+    def _render_mass(self, t, q):
+        sv = self.sv
+        self.sv_title.config(text="Limpar e sair de vários")
+        self.sv_hint.config(text="Todos começam marcados pra sair. Clique nos que FICAM. Nos outros, o CL apaga "
+                                 "todas as suas mensagens e sai, um servidor de cada vez.")
+        self.sv_back.config(text="")
+        if sv["loading"] or sv["guilds"] is None:
+            t.insert("end", "Carregando seus servidores…", "empty")
+            return
+        n = 0
+        for gg in sv["guilds"]:
+            if q and q not in fold(gg.get("name", "")):
+                continue
+            res = sv["bres"].get(gg["id"])
+            mt = "meta"
+            if gg.get("owner"):
+                right, rt, meta = "Dono", "fixed", "Você é o dono: o Discord não deixa sair, fica"
+            elif gg["id"] in sv["mkeep"]:
+                right, rt, meta = "Fica", "keep", "Nada muda aqui"
+            else:
+                right, rt, meta = "Sai", "go", "Apaga suas mensagens e sai"
+            if res == "limpando":
+                right, rt, meta = "Limpando…", "fixed", "Apagando suas mensagens agora"
+            elif res == "parado":
+                right, rt, meta, mt = "Parado", "fixed", "Parou no meio, não saiu", "bad"
+            elif res and res != "saiu":
+                right, rt, meta, mt = "Erro", "go", res, "bad"
+            self._row(t, n, gg["name"], right, rt, meta, mt, on_click=lambda gg=gg: self._mass_toggle(gg))
+            n += 1
+        if not n:
+            t.insert("end", "Nada encontrado com esse nome." if q else "Você não está em nenhum servidor.", "empty")
 
     # ---------- histórico ----------
     def _summary(self, r):
@@ -3163,9 +3364,21 @@ class App(tk.Tk):
                 self.write(f"A limpeza do servidor terminou. Saindo de {g['name']}…", MUTED)
                 self.sv["lphase"] = "saindo"
                 self._srv_leave(g)
+            elif self.batch is not None:
+                pass
             elif kind not in ("cancelado", "erro"):
                 self.write("Não saí do servidor porque a limpeza não foi até o fim (parou ou bateu na Quantidade). "
                            "Quando apagar tudo, dá pra sair pela aba Servidores.", YELLOW)
+        if self.batch is not None and r and r.get("guild") and self.batch_cur \
+                and self.batch_cur["id"] == r["channel_id"]:
+            if kind in ("parado", "cancelado"):
+                self._mass_end(stopped=True)
+                return
+            if kind == "erro":
+                self._mass_after(self.batch_cur, f"Erro: {text}")
+            elif not (complete and r.get("leave")):
+                self._mass_after(self.batch_cur, "Não foi até o fim, não saiu")
+            # se foi até o fim, _srv_leave já foi chamado e o _left segue a fila
         self._render_srv()
 
     # ---------- atualização ----------
@@ -3242,6 +3455,8 @@ class App(tk.Tk):
                         self.counter.config(text=f"de {self.total} apagadas")
                 elif kind == "preview":
                     self._preview(d)
+                    if self.batch is not None and self.phase == "confirmar":
+                        self._main_action()      # em massa: já confirmou lá na aba Servidores
                 elif kind == "break":
                     self._on_break(d["seconds"])
                 elif kind == "scan":
