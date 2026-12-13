@@ -135,9 +135,12 @@ def yield_wait(seconds):
 
 # ---------- worker ----------
 # ---------- versão e atualização automática ----------
-APP_VERSION = "2.3.0"
+APP_VERSION = "2.3.1"
 # onde ficam as versões novas (repositório público no GitHub). Vazio = não procura atualização.
 UPDATE_BASE = "https://raw.githubusercontent.com/Samufado/cl/main/"
+# de onde vem a versão nova, igual nos 3 apps (Mira, Otimizador, CL): o site, sem cache. O versao.json do GitHub
+# fica até 5 min em cache (e o "?t=" não fura). Se o site cair, lê do GitHub.
+VERSAO_SITE = "https://samufado.vercel.app/api/apps/cl/versao"
 
 
 def ver_tuple(v):
@@ -159,15 +162,23 @@ def can_self_update():
 
 def install_update():
     """Procura versão nova. Se tiver, baixa, confere e troca o CL.pyw. Devolve as infos ou None."""
-    info = json.loads(_fetch(UPDATE_BASE + "versao.json").decode("utf-8"))
+    try:
+        info = json.loads(_fetch(VERSAO_SITE).decode("utf-8"))
+    except Exception:
+        info = json.loads(_fetch(UPDATE_BASE + "versao.json").decode("utf-8"))
+    sha = str(info["sha256"]).lower()
     if ver_tuple(info["versao"]) <= ver_tuple(APP_VERSION):
         return None
     skip = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pular_versao.txt")
-    if os.path.exists(skip) and open(skip, encoding="utf-8").read().strip() == info["sha256"]:
+    if os.path.exists(skip) and open(skip, encoding="utf-8").read().strip().lower() == sha:
         return None                                 # essa versão já deu erro aqui antes
     # cada versão tem um arquivo com nome próprio: nunca vem do cache uma versão misturada com outra
-    data = _fetch(UPDATE_BASE + info.get("arquivo", "CL.pyw"), timeout=20)
-    if hashlib.sha256(data).hexdigest() != info["sha256"]:
+    # o site manda "url" (link preso ao commit); o versao.json antigo manda "arquivo"
+    url = info.get("url") or UPDATE_BASE + info.get("arquivo", "CL.pyw")
+    if not url.startswith("https://"):
+        raise ValueError("link de atualização inválido")
+    data = _fetch(url, timeout=20)
+    if hashlib.sha256(data).hexdigest() != sha:
         raise ValueError("o arquivo baixado veio diferente do esperado")
     compile(data, "CL.pyw", "exec")              # não instala código quebrado
     me = os.path.abspath(__file__)
@@ -3382,7 +3393,7 @@ class App(tk.Tk):
         self._render_srv()
 
     # ---------- atualização ----------
-    UPDATE_EVERY_MS = 10 * 60 * 1000   # com o app aberto, procura de novo a cada 10 minutos
+    UPDATE_EVERY_MS = 2 * 60 * 1000    # com o app aberto, procura a cada 2 minutos (igual nos 3 apps)
 
     def _update_tick(self):
         if self.update_pending:
