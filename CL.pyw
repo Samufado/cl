@@ -136,7 +136,7 @@ def yield_wait(seconds):
 
 # ---------- worker ----------
 # ---------- versão e atualização automática ----------
-APP_VERSION = "2.4.0"
+APP_VERSION = "2.4.1"
 # onde ficam as versões novas (repositório público no GitHub). Vazio = não procura atualização.
 UPDATE_BASE = "https://raw.githubusercontent.com/Samufado/cl/main/"
 # de onde vem a versão nova, igual nos 3 apps (Mira, Otimizador, CL): o site, sem cache. O versao.json do GitHub
@@ -1798,7 +1798,7 @@ class App(tk.Tk):
         self._erro_ultimo = 0
         self._erro_cover = None
         if can_self_update():
-            self._update_tick()
+            self.after(1000, self._update_tick)    # procura em 1 s, até na tela da key (igual nos 3 apps)
         self.after(33, self._animate)
         self.after(1000, self._pf_tick)
         if self._veio_de_update:
@@ -3737,7 +3737,8 @@ class App(tk.Tk):
                 self._show_updating(self.update_pending)
         else:
             threading.Thread(target=self._check_update, daemon=True).start()
-        self.after(self.UPDATE_EVERY_MS, self._update_tick)
+        # na tela da key procura a cada 1 min (a pessoa está parada esperando); com o app aberto, a cada 2 min
+        self.after(60 * 1000 if self.screen == "key" else self.UPDATE_EVERY_MS, self._update_tick)
 
     def _check_update(self):
         try:
@@ -3756,6 +3757,8 @@ class App(tk.Tk):
             return False
         if self.screen == "login" and self.lg_token.get().strip():
             return False
+        if self.screen == "key" and not self.key_btn.enabled:
+            return False                 # no meio de conferir a key
         return True
 
     def _updated(self, info):

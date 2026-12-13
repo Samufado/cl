@@ -1,7 +1,7 @@
 {
-  "versao": "2.4.0",
-  "arquivo": "versoes/CL-2.4.0.pyw",
-  "sha256": "61ce69ca22e062500ffb3ec9ccee65d2034514ec52b48bee90290fdf43dd1c5b",
-  "novidades": "Agora o CL pede key (igual ao Mira e ao Otimizador) e tem aba Perfil, tela de atualização e aviso de erro iguais nos 3 apps",
+  "versao": "2.4.1",
+  "arquivo": "versoes/CL-2.4.1.pyw",
+  "sha256": "75d66f5d80a818cac4d7fa4c850bfebd1e96613853a5e09fa6f6dd7a1ff0b856",
+  "novidades": "Procura atualização já na tela da key (em 1 s e depois a cada 1 min)",
   "data": "2026-12-13"
 }
