@@ -135,7 +135,7 @@ def yield_wait(seconds):
 
 # ---------- worker ----------
 # ---------- versão e atualização automática ----------
-APP_VERSION = "﻿2.3.2"
+APP_VERSION = "2.3.2"
 # onde ficam as versões novas (repositório público no GitHub). Vazio = não procura atualização.
 UPDATE_BASE = "https://raw.githubusercontent.com/Samufado/cl/main/"
 # de onde vem a versão nova, igual nos 3 apps (Mira, Otimizador, CL): o site, sem cache. O versao.json do GitHub

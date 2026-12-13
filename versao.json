@@ -1,7 +1,7 @@
 {
-  "versao": "﻿2.3.2",
-  "arquivo": "versoes/CL-﻿2.3.2.pyw",
-  "sha256": "f85b6eb221e4838876af7e014685819c95d346e44a457671b13671a92bd0976e",
+  "versao": "2.3.2",
+  "arquivo": "versoes/CL-2.3.2.pyw",
+  "sha256": "3caa2c9047aaf17fd9f1364c9df73ca761c48300c062d981f87302be49d8ef46",
   "novidades": "Atualizar agora mostra uma tela de atualizando e reabre sozinho",
   "data": "2026-12-13"
 }
