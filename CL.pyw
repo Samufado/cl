@@ -135,7 +135,7 @@ def yield_wait(seconds):
 
 # ---------- worker ----------
 # ---------- versão e atualização automática ----------
-APP_VERSION = "2.3.1"
+APP_VERSION = "﻿2.3.2"
 # onde ficam as versões novas (repositório público no GitHub). Vazio = não procura atualização.
 UPDATE_BASE = "https://raw.githubusercontent.com/Samufado/cl/main/"
 # de onde vem a versão nova, igual nos 3 apps (Mira, Otimizador, CL): o site, sem cache. O versao.json do GitHub
@@ -3398,7 +3398,7 @@ class App(tk.Tk):
     def _update_tick(self):
         if self.update_pending:
             if self._can_restart():
-                self._restart()
+                self._show_updating(self.update_pending)
         else:
             threading.Thread(target=self._check_update, daemon=True).start()
         self.after(self.UPDATE_EVERY_MS, self._update_tick)
@@ -3429,16 +3429,59 @@ class App(tk.Tk):
         self.write(f"CL atualizado para a versão {v}." + (f" Novidades: {news}" if news else ""), GREEN)
         if self._can_restart():
             self.set_status(f"Atualizando para {v}…", GREEN)
-            self.after(1800, self._restart)
+            self._show_updating(info)
         else:
             self.write("O CL reabre na versão nova assim que a limpeza terminar.", MUTED)
 
+    def _show_updating(self, info):
+        """Padrão dos 3 apps: cobre a janela com "Atualizando o CL", espera um pouco e reabre (sem caixa nem som)."""
+        if getattr(self, "_upd_cover", None) is not None:
+            return
+        try:
+            v = info.get("versao", "")
+            news = (info.get("novidades") or "").strip()
+            cover = tk.Frame(self, bg=BG)
+            cover.place(x=0, y=0, relwidth=1, relheight=1)
+            cover.lift()
+            card = tk.Frame(cover, bg="#0c0d11", highlightthickness=1, highlightbackground=LINE, padx=34, pady=26)
+            card.place(relx=0.5, rely=0.5, anchor="center")
+            tk.Label(card, text="⟳", bg="#0c0d11", fg=GREEN, font=("Segoe UI", 30)).pack()
+            tk.Label(card, text="Atualizando o CL", bg="#0c0d11", fg=TEXT,
+                     font=("Segoe UI Semibold", 16)).pack(pady=(6, 0))
+            tk.Label(card, text=f"Indo pra versão {v}. Ele reabre sozinho em instantes.", bg="#0c0d11", fg=MUTED,
+                     font=("Segoe UI", 10)).pack(pady=(4, 0))
+            if news:
+                tk.Label(card, text=news[:180], bg="#0c0d11", fg=FAINT, font=("Segoe UI", 9),
+                         wraplength=340, justify="center").pack(pady=(8, 0))
+            bar_bg = tk.Frame(card, bg=LINE, height=3, width=300)
+            bar_bg.pack(pady=(14, 0))
+            bar_bg.pack_propagate(False)
+            bar = tk.Frame(bar_bg, bg=GREEN, height=3, width=0)
+            bar.place(x=0, y=0, relheight=1, width=0)
+            self._upd_cover = cover
+
+            def grow(step=0):
+                if step <= 26:
+                    bar.place_configure(width=int(300 * step / 26))
+                    self.after(100, grow, step + 1)
+            grow()
+        except Exception:
+            self._upd_cover = None
+        self.after(2800, self._restart)
+
     def _restart(self):
+        cover = getattr(self, "_upd_cover", None)
         if not self._can_restart():
+            if cover is not None:
+                cover.destroy()
+                self._upd_cover = None
             return
         try:
             subprocess.Popen([sys.executable], cwd=os.path.dirname(sys.executable), close_fds=True)
         except OSError as e:
+            if cover is not None:
+                cover.destroy()
+                self._upd_cover = None
             self.write(f"Feche e abra o CL para usar a versão nova ({e}).", YELLOW)
             return
         self._on_close()
