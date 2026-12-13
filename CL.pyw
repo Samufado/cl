@@ -17,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import messagebox
@@ -135,7 +136,7 @@ def yield_wait(seconds):
 
 # ---------- worker ----------
 # ---------- versão e atualização automática ----------
-APP_VERSION = "2.3.2"
+APP_VERSION = "2.4.0"
 # onde ficam as versões novas (repositório público no GitHub). Vazio = não procura atualização.
 UPDATE_BASE = "https://raw.githubusercontent.com/Samufado/cl/main/"
 # de onde vem a versão nova, igual nos 3 apps (Mira, Otimizador, CL): o site, sem cache. O versao.json do GitHub
@@ -1309,6 +1310,283 @@ TOKEN_FILE = os.path.join(APP_DIR, "conta.dat")
 CONSENT_FILE = os.path.join(APP_DIR, "aceite.txt")
 
 
+# ---------- key (igual ao Mira e ao Otimizador) ----------
+# O servidor (Site Samufado, /api/cl/licenca e /ping) prende cada key no 1º PC que ativar e devolve um token
+# ASSINADO. Aqui só tem a chave pública: dá pra conferir o token, mas não dá pra fabricar um. O token só vale
+# neste PC (leva o HWID), só no CL (p = "cl") e por 3 dias sem internet. Keys do CL começam com CL-.
+LIC_SERVIDOR = "https://samufado.vercel.app/api/cl/licenca"
+LIC_PING = "https://samufado.vercel.app/api/cl/ping"
+LIC_PREFIXO = "CL"
+LIC_EXEMPLO = "CL-XXXXX-XXXXX-XXXXX-XXXXX"
+# chave pública ECDSA P-256 (a privada fica só na Vercel) — a mesma do Mira e do Otimizador
+LIC_CHAVE_PUBLICA = ("MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEeKBQIIi4z2nyTILNZ9xwEljohSFXfn7lrMWJ5GGi9/+qvr3Yj2lrSdbgMlj/"
+                     "yYG7c80xEDVmejNa/bsid7Bsug==")
+# PCs do Samufado (mesma lista do Comum\AppInfo.cs): o Perfil mostra o selo "Dono"
+DONO_HWIDS = {"9a782e75aaac90bb936ba24926fdf903276ce178bf9810df7c8e8f3c23cf3a2e"}
+
+# curva P-256 (conferir a assinatura sem biblioteca de fora)
+_P = 0xffffffff00000001000000000000000000000000ffffffffffffffffffffffff
+_N = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551
+_A = _P - 3
+_G = (0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296,
+      0x4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5)
+
+
+def _ec_add(p1, p2):
+    if p1 is None:
+        return p2
+    if p2 is None:
+        return p1
+    (x1, y1), (x2, y2) = p1, p2
+    if x1 == x2:
+        if (y1 + y2) % _P == 0:
+            return None
+        m = (3 * x1 * x1 + _A) * pow(2 * y1, -1, _P) % _P
+    else:
+        m = (y2 - y1) * pow(x2 - x1, -1, _P) % _P
+    x3 = (m * m - x1 - x2) % _P
+    return x3, (m * (x1 - x3) - y1) % _P
+
+
+def _ec_mul(k, pt):
+    r = None
+    while k:
+        if k & 1:
+            r = _ec_add(r, pt)
+        pt = _ec_add(pt, pt)
+        k >>= 1
+    return r
+
+
+def _b64u(s):
+    s = s.replace("-", "+").replace("_", "/")
+    return base64.b64decode(s + "=" * (-len(s) % 4))
+
+
+def ecdsa_ok(corpo, sig):
+    """Confere assinatura ECDSA P-256 / SHA-256 (formato r||s, 64 bytes) com a chave pública do servidor."""
+    try:
+        der = base64.b64decode(LIC_CHAVE_PUBLICA)
+        q = (int.from_bytes(der[-64:-32], "big"), int.from_bytes(der[-32:], "big"))
+        if len(sig) != 64:
+            return False
+        r, s = int.from_bytes(sig[:32], "big"), int.from_bytes(sig[32:], "big")
+        if not (0 < r < _N and 0 < s < _N):
+            return False
+        z = int.from_bytes(hashlib.sha256(corpo).digest(), "big")
+        w = pow(s, -1, _N)
+        pt = _ec_add(_ec_mul(z * w % _N, _G), _ec_mul(r * w % _N, q))
+        return pt is not None and pt[0] % _N == r
+    except Exception:
+        return False
+
+
+_HWID = None
+
+
+def lic_hwid():
+    """Mesmo cálculo do Mira e do Otimizador: o painel reconhece o PC do dono nos 3."""
+    global _HWID
+    if _HWID:
+        return _HWID
+    import ctypes
+    import winreg
+    guid, serial, cpu = "", 0, ""
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography", 0,
+                            winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as k:
+            guid = winreg.QueryValueEx(k, "MachineGuid")[0] or ""
+    except OSError:
+        pass
+    try:
+        raiz = os.path.splitdrive(os.environ.get("SystemRoot", "C:\\Windows"))[0] + "\\"
+        n = ctypes.c_uint32(0)
+        ctypes.windll.kernel32.GetVolumeInformationW(ctypes.c_wchar_p(raiz), None, 0, ctypes.byref(n),
+                                                      None, None, None, 0)
+        serial = n.value
+    except Exception:
+        pass
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0", 0,
+                            winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as k:
+            cpu = winreg.QueryValueEx(k, "ProcessorNameString")[0] or ""
+    except OSError:
+        pass
+    _HWID = hashlib.sha256(f"mira-hwid|{guid}|{serial:08X}|{cpu.strip()}".encode("utf-8")).hexdigest()
+    return _HWID
+
+
+class Licenca:
+    """Key do CL (porte do Licenca.cs do Otimizador). Estado guardado em licenca.json na pasta do CL."""
+    atual = None              # dados do token válido agora (None = precisa ativar/checar)
+    ping_recusado = False     # servidor recusou o "vivo": confere já
+    OK, RECUSADA, SEM_CONEXAO = "ok", "recusada", "sem_conexao"
+
+    @staticmethod
+    def _arquivo():
+        return os.path.join(APP_DIR, "licenca.json")
+
+    @classmethod
+    def ler(cls):
+        try:
+            with open(cls._arquivo(), encoding="utf-8") as f:
+                d = json.load(f)
+            return d if isinstance(d, dict) else None
+        except (OSError, ValueError):
+            return None
+
+    @classmethod
+    def gravar(cls, d):
+        try:
+            os.makedirs(APP_DIR, exist_ok=True)
+            with open(cls._arquivo(), "w", encoding="utf-8") as f:
+                json.dump(d, f)
+        except OSError:
+            pass
+
+    @classmethod
+    def key_salva(cls):
+        k = (cls.ler() or {}).get("key") or ""
+        return k or None
+
+    @classmethod
+    def perfil_salvo(cls):
+        return (cls.ler() or {}).get("perfil")
+
+    @classmethod
+    def ultima_checagem(cls):
+        c = (cls.ler() or {}).get("checado") or 0
+        return c / 1000 if c > 0 else None
+
+    @staticmethod
+    def conferir(token, agora):
+        """Devolve (dados, motivo). dados=None quando o token não vale."""
+        try:
+            partes = token.split(".")
+            if len(partes) != 2:
+                return None, "formato"
+            if not ecdsa_ok(partes[0].encode("ascii"), _b64u(partes[1])):
+                return None, "assinatura"
+            d = json.loads(_b64u(partes[0]).decode("utf-8"))
+            if d.get("p") != "cl":
+                return None, "produto"                       # token do Mira ou do Otimizador
+            if d.get("h") != lic_hwid():
+                return None, "pc"                            # token de outro PC
+            if agora > d.get("ate", 0):
+                return None, "offline"                       # passou do tempo offline
+            if d.get("exp", 0) and agora > d["exp"]:
+                return None, "vencida"
+            if agora < d.get("em", 0) - 3_600_000:
+                return None, "relogio"                       # relógio atrasado de propósito
+            return d, ""
+        except Exception as e:
+            return None, f"erro: {e}"
+
+    @classmethod
+    def carregar_local(cls):
+        cls.atual = None
+        s = cls.ler()
+        if not s or not s.get("token"):
+            return False
+        agora = int(time.time() * 1000)
+        if s.get("visto", 0) > 0 and agora < s["visto"] - 3_600_000:
+            return False                                     # relógio voltou: pede checagem online
+        d, _m = cls.conferir(s["token"], agora)
+        if d is None:
+            return False
+        cls.atual = d
+        if agora > s.get("visto", 0):
+            s["visto"] = agora
+            cls.gravar(s)
+        return True
+
+    @staticmethod
+    def _post(url, corpo, timeout):
+        req = urllib.request.Request(url, data=json.dumps(corpo).encode("utf-8"), method="POST",
+                                     headers={"Content-Type": "application/json", "User-Agent": f"CL/{APP_VERSION}"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read()
+
+    @classmethod
+    def ativar(cls, key):
+        """Ativa (ou re-checa) a key. Devolve (status, mensagem)."""
+        key = key.strip()
+        try:
+            code, raw = cls._post(LIC_SERVIDOR, {"key": key, "hwid": lic_hwid(), "versao": APP_VERSION}, 15)
+        except Exception as e:
+            log_cl(f"Licença: {e}")
+            return cls.SEM_CONEXAO, "Sem conexão com o servidor de keys. Confira a internet."
+        try:
+            j = json.loads(raw.decode("utf-8"))
+        except Exception:
+            j = {}
+        if j.get("ok") and j.get("token"):
+            agora = int(time.time() * 1000)
+            d, motivo = cls.conferir(j["token"], agora)
+            if d is None:
+                log_cl(f"Licença: token recusado ({motivo}).")
+                txt = ("O relógio do Windows está diferente do servidor. Ligue \"Definir horário automaticamente\" "
+                       "e confira o fuso.") if motivo in ("relogio", "offline", "vencida") \
+                    else "O servidor respondeu algo inválido. Atualize o CL."
+                return cls.RECUSADA, f"{txt} (código: {motivo})"
+            s = cls.ler() or {}
+            s["perfil"] = j.get("perfil") or (s.get("perfil") if s.get("key") == key else None)
+            s.update(key=key, token=j["token"], visto=max(s.get("visto", 0), agora), checado=agora)
+            cls.gravar(s)
+            cls.atual = d
+            return cls.OK, ""
+        # 429 e 5xx não são culpa da key: "sem conexão" (não derruba quem já tem licença)
+        if code == 429 or code >= 500:
+            return cls.SEM_CONEXAO, j.get("msg") or "Servidor ocupado. Tente de novo em instantes."
+        return cls.RECUSADA, j.get("msg") or "Key recusada."
+
+    @classmethod
+    def revalidar(cls):
+        """Checagem de fundo. Só apaga a licença se o servidor disser NÃO com todas as letras."""
+        k = cls.key_salva()
+        if not k:
+            cls.atual = None
+            return cls.RECUSADA, "Sem key."
+        st, msg = cls.ativar(k)
+        if st == cls.RECUSADA:
+            cls.atual = None
+            s = cls.ler()
+            if s:
+                s["token"] = ""                              # a key fica salva pra não ter que colar de novo
+                cls.gravar(s)
+        elif st == cls.SEM_CONEXAO:
+            cls.carregar_local()                             # continua valendo até o "ate" do token
+        return st, msg
+
+    @classmethod
+    def ping(cls, evento, timeout=8):
+        """Avisa o servidor: "abriu", "vivo" ou "fechou". Nunca trava nem dá erro."""
+        k = cls.key_salva()
+        if not k or cls.atual is None:
+            return
+        try:
+            code, _raw = cls._post(LIC_PING, {"key": k, "hwid": lic_hwid(), "evento": evento,
+                                              "versao": APP_VERSION}, timeout)
+            if code == 403:
+                cls.ping_recusado = True                     # key apagada, banida ou de outro PC
+        except Exception:
+            pass
+
+
+def log_cl(msg):
+    """Log simples em texto (igual ao log.txt do Mira e do Otimizador)."""
+    try:
+        os.makedirs(APP_DIR, exist_ok=True)
+        with open(os.path.join(APP_DIR, "log.txt"), "a", encoding="utf-8") as f:
+            f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n")
+    except OSError:
+        pass
+
+
+
 def _dpapi(data, protect):
     """Criptografa/descriptografa com a proteção do Windows: só a sua conta do Windows abre."""
     import ctypes
@@ -1512,14 +1790,31 @@ class App(tk.Tk):
         self.after(100, self._poll)
         self.update_pending = None    # versão nova já instalada, esperando a hora de reabrir
         self._update_warned = False
+        self._saindo_update = False
+        self._veio_de_update = os.environ.pop("CL_ATUALIZADO", None)
+        # erro e crash: o mesmo cartão nos 3 apps (nada de caixa do Windows com som)
+        self.report_callback_exception = self._erro_tk
+        threading.excepthook = self._erro_thread
+        self._erro_ultimo = 0
+        self._erro_cover = None
         if can_self_update():
             self._update_tick()
         self.after(33, self._animate)
+        self.after(1000, self._pf_tick)
+        if self._veio_de_update:
+            self.write(f"CL atualizado · Atualizado para a versão {APP_VERSION}.", GREEN)
 
-        if os.path.exists(CONSENT_FILE):
-            self._enter()
+        # key: sem licença válida neste PC, nada abre (igual ao Mira e ao Otimizador)
+        self._lic_loops = False
+        if Licenca.carregar_local():
+            self._lic_liberado()
         else:
-            self.show("consent")
+            ks = Licenca.key_salva()
+            if ks:
+                self.key_field.set(ks)
+            self.show("key")
+            if ks and len(ks) >= 20:
+                self._do_ativar()          # já tinha key salva (passou o limite offline): tenta sozinho
 
     def _enter(self):
         """Depois do aviso: entra direto com a conta salva, ou mostra o login."""
@@ -1664,7 +1959,7 @@ class App(tk.Tk):
         self._link(self.p_logout, self._logout, hover=RED)
         self.tabs = []
         for key, label in (("main", "Apagar"), ("dms", "DMs"), ("groups", "Grupos"), ("servers", "Servidores"),
-                           ("hist", "Histórico")):
+                           ("hist", "Histórico"), ("perfil", "Perfil")):
             tab = T(label, MUTED, F_LABEL, group=g)
             self._link(tab, lambda key=key: self.show(key))
             self.tabs.append((key, tab))
@@ -1807,17 +2102,41 @@ class App(tk.Tk):
         self.w_open = self._float(self.open_btn, g)
         self.w_clear = self._float(self.clear_btn, g)
 
+        # ----- ativar a key (igual nos 3 apps) -----
+        g = "g_key"
+        self.key_title = T("Ativar o CL", TEXT, F_H2, group=g)
+        self.key_hint = T("Cole a key que você recebeu do Samufado.", MUTED, F_SMALL, wrap=True, group=g)
+        self.key_field = Field(sky, placeholder=LIC_EXEMPLO)
+        self.w_key_field = self._float(self.key_field, g)
+        self.key_field.entry.bind("<Return>", lambda e: self._do_ativar())
+        self.key_note = T("A key fica presa a este PC na primeira ativação. Não funciona em outro computador.",
+                          FAINT, F_SMALL, wrap=True, group=g)
+        self.key_msg = T(" ", RED, F_SMALL, wrap=True, group=g)
+        self.key_btn = Button(sky, "Ativar", self._do_ativar)
+        self.w_key_btn = self._float(self.key_btn, g)
+
+        # ----- perfil (a mesma aba nos 3 apps; o desenho é refeito a cada segundo) -----
+        g = "g_perf"
+        self.pf_check = Button(sky, "Checar agora", self._pf_checar)
+        self.w_pf_check = self._float(self.pf_check, g)
+        self._pf_msg = None          # (texto, cor) embaixo do botão
+        self._pf_show_key = False
+
         sky.bind("<Configure>", lambda e: self._relayout(), add="+")
 
     # ---------- telas ----------
     def show(self, screen):
+        if screen != "key" and Licenca.atual is None:
+            screen = "key"              # sem key válida, só a tela de ativar
         if screen in self.APP_SCREENS and not self.session:
             screen = "login"
         self.screen = screen
         visible = {"consent": {"g_consent"}, "login": {"g_login"}, "main": {"g_app", "g_main"},
                    "hist": {"g_app", "g_hist"}, "pick": {"g_app", "g_pick"}, "dms": {"g_app", "g_close"},
-                   "groups": {"g_app", "g_close"}, "servers": {"g_app", "g_srv"}}[screen]
-        for grp in ("g_consent", "g_login", "g_app", "g_main", "g_hist", "g_pick", "g_close", "g_srv"):
+                   "groups": {"g_app", "g_close"}, "servers": {"g_app", "g_srv"}, "key": {"g_key"},
+                   "perfil": {"g_app", "g_perf"}}[screen]
+        for grp in ("g_consent", "g_login", "g_app", "g_main", "g_hist", "g_pick", "g_close", "g_srv", "g_key",
+                    "g_perf"):
             self.sky.itemconfig(grp, state="normal" if grp in visible else "hidden")
         active = "main" if screen == "pick" else screen
         for key, tab in self.tabs:
@@ -1838,7 +2157,7 @@ class App(tk.Tk):
             self._render_srv()
         self._relayout()
 
-    APP_SCREENS = ("main", "hist", "pick", "dms", "groups", "servers")
+    APP_SCREENS = ("main", "hist", "pick", "dms", "groups", "servers", "perfil")
 
     def _relayout(self):
         if self._layout_job is None:
@@ -1874,6 +2193,20 @@ class App(tk.Tk):
             win(self.w_cs_check, ix, y, self.cs_check.winfo_reqwidth(), S(26))
             y += S(26) + S(16)
             win(self.w_cs_btn, ix - S(4), y, iw + S(8), S(48))
+            y += S(48) + P - S(4)
+            panels.append((px, top, px + cw, y, S(16)))
+            sky.set_panels(panels)
+            return
+
+        if self.screen == "key":
+            y += S(30)
+            top = y
+            y = self.key_title.place(ix, y + P) + S(4)
+            y = self.key_hint.place(ix, y, iw) + S(16)
+            win(self.w_key_field, ix, y, iw, S(46))
+            y = self.key_note.place(ix, y + S(46) + S(8), iw) + S(10)
+            y = self.key_msg.place(ix, y, iw) + S(14)
+            win(self.w_key_btn, ix - S(4), y, iw + S(8), S(48))
             y += S(48) + P - S(4)
             panels.append((px, top, px + cw, y, S(16)))
             sky.set_panels(panels)
@@ -2036,6 +2369,9 @@ class App(tk.Tk):
             list_bottom = max(y + S(80), bottom - S(12))
             win(self.w_pk_list, px + S(12), y, cw - S(24), list_bottom - y)
             panels.append((px, top, px + cw, list_bottom + S(12), S(16)))
+
+        elif self.screen == "perfil":
+            self._layout_perfil(y, px, cw, ix, iw, P, gap, panels, win)
 
         else:  # histórico
             by = bottom - S(48) + S(4)
@@ -3433,41 +3769,68 @@ class App(tk.Tk):
         else:
             self.write("O CL reabre na versão nova assim que a limpeza terminar.", MUTED)
 
+    # ---------- tela "Atualizando" (o mesmo cartão nos 3 apps) ----------
+    UPDATE_WAIT_MS = 2800     # quanto o cartão fica na tela antes de reabrir (igual nos 3)
+
+    def _icon_small(self):
+        if getattr(self, "_icon_s", None) is None:
+            f = max(1, round(64 / S(36)))
+            self._icon_s = self._icon.subsample(f) if f > 1 else self._icon
+        return self._icon_s
+
+    def _card_atualizando(self, parent, v, news):
+        """Ícone, "Atualizando o CL", "Indo pra versão N. Ele reabre sozinho em instantes.", novidades e barrinha."""
+        card = tk.Frame(parent, bg=INSET, highlightthickness=1, highlightbackground=LINE, padx=S(20), pady=S(18))
+        tk.Label(card, image=self._icon_small(), bg=INSET).grid(row=0, column=0, rowspan=4, sticky="n", padx=(0, S(12)))
+        tk.Label(card, text="Atualizando o CL", bg=INSET, fg=TEXT, font=F_H2, anchor="w").grid(row=0, column=1, sticky="w")
+        tk.Label(card, text=f"Indo pra versão {v}. Ele reabre sozinho em instantes.", bg=INSET, fg=MUTED, font=F_SMALL,
+                 anchor="w", justify="left", wraplength=S(280)).grid(row=1, column=1, sticky="w", pady=(S(3), 0))
+        if news:
+            tk.Label(card, text=news[:180], bg=INSET, fg=FAINT, font=F_SMALL, anchor="w", justify="left",
+                     wraplength=S(280)).grid(row=2, column=1, sticky="w", pady=(S(7), 0))
+        trilho = tk.Frame(card, bg=LINE, height=S(3), width=S(280))
+        trilho.grid(row=3, column=1, sticky="w", pady=(S(12), 0))
+        trilho.pack_propagate(False)
+        bar = tk.Frame(trilho, bg=ACCENT, height=S(3), width=0)
+        bar.place(x=0, y=0, relheight=1, width=0)
+        steps = 28
+
+        def grow(step=0):
+            if step <= steps and bar.winfo_exists():
+                bar.place_configure(width=int(S(280) * step / steps))
+                self.after(self.UPDATE_WAIT_MS // steps, grow, step + 1)
+        grow()
+        return card
+
     def _show_updating(self, info):
-        """Padrão dos 3 apps: cobre a janela com "Atualizando o CL", espera um pouco e reabre (sem caixa nem som)."""
+        """Padrão dos 3 apps: com a janela na tela o cartão cobre a janela; minimizado, aparece no canto da tela."""
         if getattr(self, "_upd_cover", None) is not None:
             return
+        v = info.get("versao", "")
+        news = (info.get("novidades") or "").strip()
         try:
-            v = info.get("versao", "")
-            news = (info.get("novidades") or "").strip()
-            cover = tk.Frame(self, bg=BG)
-            cover.place(x=0, y=0, relwidth=1, relheight=1)
-            cover.lift()
-            card = tk.Frame(cover, bg="#0c0d11", highlightthickness=1, highlightbackground=LINE, padx=34, pady=26)
-            card.place(relx=0.5, rely=0.5, anchor="center")
-            tk.Label(card, text="⟳", bg="#0c0d11", fg=GREEN, font=("Segoe UI", 30)).pack()
-            tk.Label(card, text="Atualizando o CL", bg="#0c0d11", fg=TEXT,
-                     font=("Segoe UI Semibold", 16)).pack(pady=(6, 0))
-            tk.Label(card, text=f"Indo pra versão {v}. Ele reabre sozinho em instantes.", bg="#0c0d11", fg=MUTED,
-                     font=("Segoe UI", 10)).pack(pady=(4, 0))
-            if news:
-                tk.Label(card, text=news[:180], bg="#0c0d11", fg=FAINT, font=("Segoe UI", 9),
-                         wraplength=340, justify="center").pack(pady=(8, 0))
-            bar_bg = tk.Frame(card, bg=LINE, height=3, width=300)
-            bar_bg.pack(pady=(14, 0))
-            bar_bg.pack_propagate(False)
-            bar = tk.Frame(bar_bg, bg=GREEN, height=3, width=0)
-            bar.place(x=0, y=0, relheight=1, width=0)
-            self._upd_cover = cover
-
-            def grow(step=0):
-                if step <= 26:
-                    bar.place_configure(width=int(300 * step / 26))
-                    self.after(100, grow, step + 1)
-            grow()
+            if self.state() == "iconic":
+                top = tk.Toplevel(self)
+                top.overrideredirect(True)
+                top.attributes("-topmost", True)
+                top.configure(bg=LINE)
+                card = self._card_atualizando(top, v, news)
+                card.pack(padx=1, pady=1)
+                top.update_idletasks()
+                x = top.winfo_screenwidth() - top.winfo_reqwidth() - S(18)
+                y = top.winfo_screenheight() - top.winfo_reqheight() - S(60)
+                top.geometry(f"+{x}+{y}")
+                self._upd_cover = top
+            else:
+                cover = tk.Frame(self, bg=BG)
+                cover.place(x=0, y=0, relwidth=1, relheight=1)
+                cover.lift()
+                card = self._card_atualizando(cover, v, news)
+                card.place(relx=0.5, rely=0.5, anchor="center")
+                self._upd_cover = cover
         except Exception:
             self._upd_cover = None
-        self.after(2800, self._restart)
+        self.after(self.UPDATE_WAIT_MS, self._restart)
 
     def _restart(self):
         cover = getattr(self, "_upd_cover", None)
@@ -3477,16 +3840,414 @@ class App(tk.Tk):
                 self._upd_cover = None
             return
         try:
-            subprocess.Popen([sys.executable], cwd=os.path.dirname(sys.executable), close_fds=True)
+            env = dict(os.environ, CL_ATUALIZADO="1")
+            subprocess.Popen([sys.executable], cwd=os.path.dirname(sys.executable), close_fds=True, env=env)
         except OSError as e:
             if cover is not None:
                 cover.destroy()
                 self._upd_cover = None
             self.write(f"Feche e abra o CL para usar a versão nova ({e}).", YELLOW)
             return
+        self._saindo_update = True
         self._on_close()
 
+    # ---------- key (igual ao Mira e ao Otimizador) ----------
+    def _do_ativar(self):
+        k = self.key_field.get().strip()
+        if len(k) < 20:
+            self.key_msg.config(text=f"Cole a key inteira ({LIC_EXEMPLO}).", fg=RED)
+            self._relayout()
+            return
+        self.key_btn.set_label("Conferindo…", enabled=False)
+        self.key_msg.config(text=" ", fg=MUTED)
+        self._relayout()
+
+        def work():
+            st, msg = Licenca.ativar(k)
+            self.events.put(("ativou", {"st": st, "msg": msg}))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _ativou(self, d):
+        self.key_btn.set_label("Ativar")
+        if d["st"] == Licenca.OK:
+            self.key_msg.config(text=" ", fg=MUTED)
+            self._lic_liberado()
+        else:
+            self.key_msg.config(text=d["msg"], fg=RED)
+            self._relayout()
+
+    def _lic_liberado(self):
+        """Key válida: entra no app (e liga os sinais pro painel de keys, uma vez só)."""
+        if self.session:
+            self.show("main")
+        elif os.path.exists(CONSENT_FILE):
+            self._enter()
+        else:
+            self.show("consent")
+        if self._lic_loops:
+            return
+        self._lic_loops = True
+        ev = "vivo" if self._veio_de_update else "abriu"     # voltar de atualização não conta como "abriu"
+        threading.Thread(target=lambda: Licenca.ping(ev), daemon=True).start()
+        self._lic_ultima = self._lic_relogio = time.time()
+        self.after(3000, self._lic_checar)                   # confere a key no servidor logo ao abrir
+        self.after(60 * 1000, self._lic_tick)
+        self.after(2 * 60 * 1000, self._vivo_tick)
+
+    def _vivo_tick(self):
+        """"Estou ligado" a cada 2 min: o painel de keys mostra quem está online e soma o tempo de uso."""
+        threading.Thread(target=lambda: Licenca.ping("vivo"), daemon=True).start()
+        self.after(2 * 60 * 1000, self._vivo_tick)
+
+    def _lic_tick(self):
+        """Re-checa a key de hora em hora (e ao acordar o PC, ou se o servidor recusou o "vivo")."""
+        agora = time.time()
+        acordou = agora - self._lic_relogio > 180
+        self._lic_relogio = agora
+        if acordou or Licenca.ping_recusado or agora - self._lic_ultima > 3600:
+            Licenca.ping_recusado = False
+            self._lic_ultima = agora
+            self._lic_checar()
+        elif not Licenca.carregar_local():
+            self._lic_checar()                               # passou do limite offline
+        self.after(60 * 1000, self._lic_tick)
+
+    def _lic_checar(self, manual=False):
+        def work():
+            st, msg = Licenca.revalidar()
+            self.events.put(("lic", {"st": st, "msg": msg, "manual": manual}))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _lic_resultado(self, d):
+        if d.get("manual"):
+            self.pf_check.set_label("Checar agora")
+            if d["st"] == Licenca.OK:
+                self._pf_aviso("Key conferida. Tudo certo.", GREEN)
+            elif d["st"] == Licenca.SEM_CONEXAO:
+                self._pf_aviso(d["msg"], YELLOW, segundos=0)
+        if Licenca.atual is None and self.screen != "key":
+            # perdeu a licença: para o que estiver fazendo e pede a key de novo
+            log_cl("Licença perdida: " + d["msg"])
+            if self.phase in ("apagando", "pausado", "procurando"):
+                try:
+                    self.stop()
+                except Exception:
+                    pass
+            self.key_msg.config(text=d["msg"], fg=RED)
+            ks = Licenca.key_salva()
+            if ks:
+                self.key_field.set(ks)
+            self.show("key")
+        elif self.screen == "perfil":
+            self._relayout()
+
+    # ---------- aba Perfil (a mesma nos 3 apps) ----------
+    DIAS_SEMANA = ("segunda-feira", "terça-feira", "quarta-feira", "quinta-feira", "sexta-feira", "sábado", "domingo")
+
+    def _pf_tick(self):
+        if self.screen == "perfil":
+            self._relayout()       # contagem ao vivo
+        self.after(1000, self._pf_tick)
+
+    def _pf_aviso(self, texto, cor, segundos=4):
+        self._pf_msg = (texto, cor)
+        self._relayout()
+        if segundos:
+            marca = self._pf_msg
+
+            def limpar():
+                if self._pf_msg is marca:
+                    self._pf_msg = None
+                    self._relayout()
+            self.after(segundos * 1000, limpar)
+
+    def _pf_checar(self):
+        self.pf_check.set_label("Conferindo…", enabled=False)
+        self._pf_msg = None
+        self._lic_checar(manual=True)
+
+    def _pf_copiar(self):
+        k = Licenca.key_salva()
+        if not k:
+            return
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(k)
+            self._pf_aviso("Key copiada.", GREEN)
+        except tk.TclError:
+            self._pf_aviso("Não deu pra copiar agora, tente de novo.", YELLOW)
+
+    def _pf_mostrar(self):
+        self._pf_show_key = not self._pf_show_key
+        self._relayout()
+
+    @staticmethod
+    def _ha(seg):
+        return ("agora há pouco" if seg < 60 else f"há {int(seg // 60)} min" if seg < 3600
+                else f"há {int(seg // 3600)} h" if seg < 86400 else f"há {int(seg // 86400)} dias")
+
+    def _layout_perfil(self, y, px, cw, ix, iw, P, gap, panels, win):
+        sky = self.sky
+        sky.delete("pf_dyn")
+        tags = ("ui", "g_perf", "pf_dyn")
+        d = Licenca.atual or {}
+        p = Licenca.perfil_salvo() or {}
+        ks = Licenca.key_salva()
+        agora = time.time()
+        exp = (d.get("exp") if d else None) or p.get("expira") or 0
+        vitalicia = exp == 0
+        vence = exp / 1000 if exp else None
+        ativada = p.get("ativada", 0) / 1000 if p.get("ativada") else None
+        dono = str(p.get("dono") or "").strip()
+        id_discord = len(dono) >= 15 and dono.isdigit()   # o painel às vezes guarda o ID do Discord
+        nome = dono if dono and not id_discord else "Você"
+        final = d.get("k") or (ks[-5:] if ks and len(ks) >= 5 else "?????")
+        dias = int(p.get("dias") or 0)
+        plano = "vitalícia" if vitalicia else f"plano de {dias} dias" if dias > 0 else "com prazo"
+
+        def txt(x, yy, text, fill, font, anchor="nw", width=None):
+            kw = {"width": width} if width else {}
+            return sky.create_text(x, yy, text=text, fill=fill, font=font, anchor=anchor, tags=tags, **kw)
+
+        def bb(i):
+            return sky.bbox(i) or (0, 0, 0, 0)
+
+        def pill(x, cy, text, color, right=False):
+            t = txt(0, 0, text, color, F_SMALL_B)
+            x1, y1, x2, y2 = bb(t)
+            w, h, padx, pady = x2 - x1, y2 - y1, S(9), S(3)
+            left = x - w - 2 * padx if right else x
+            top = cy - h / 2 - pady
+            round_rect(sky, left, top, left + w + 2 * padx, top + h + 2 * pady, (h + 2 * pady) / 2,
+                       fill=mix(BG, color, 0.16), outline=mix(BG, color, 0.45), tags=tags)
+            sky.coords(t, left + padx, top + pady)
+            sky.tag_raise(t)
+
+        # situação da key
+        falta = (vence - agora) if vence else None
+        if not d:
+            st_txt, st_cor = "Sem key", RED
+        elif vitalicia:
+            st_txt, st_cor = "Ativa", GREEN
+        elif falta <= 0:
+            st_txt, st_cor = "Vencida", RED
+        elif falta < 3 * 86400:
+            st_txt, st_cor = "Vence logo", RED
+        elif falta < 7 * 86400:
+            st_txt, st_cor = "Vence em breve", YELLOW
+        else:
+            st_txt, st_cor = "Ativa", GREEN
+        cor = RED if falta is not None and falta < 3 * 86400 else YELLOW if falta is not None and falta < 7 * 86400 \
+            else ACCENT_HOVER
+
+        # ---------- topo: avatar, nome, situação ----------
+        top = y
+        av = S(52)
+        ax, ay = ix, top + P
+        sky.create_oval(ax, ay, ax + av, ay + av, fill=ACCENT, outline="", tags=tags)
+        txt(ax + av / 2, ay + av / 2, nome[:1].upper(), "#ffffff", (F_TITLE[0], 18), "center")
+        nx = ax + av + S(14)
+        n = txt(nx, ay + S(3), nome, TEXT, F_H2)
+        if lic_hwid() in DONO_HWIDS:
+            pill(bb(n)[2] + S(8), (bb(n)[1] + bb(n)[3]) / 2, "Dono", ACCENT_HOVER)
+        txt(nx, bb(n)[3] + S(3), f"Key …{final} · {plano}", MUTED, F_SMALL)
+        pill(ix + iw, ay + av / 2, st_txt, st_cor, right=True)
+        y = ay + av + P
+        panels.append((px, top, px + cw, y, S(16)))
+
+        # ---------- tempo de key ----------
+        top = y + gap
+        yy = bb(txt(ix, top + P, "Tempo de key", TEXT, F_LABEL))[3] + S(10)
+        if not d:
+            n = txt(ix, yy, "Sem key", RED, F_TITLE)
+            aviso, aviso_cor = "Feche e abra o CL de novo pra colar sua key.", RED
+        elif vitalicia:
+            n = txt(ix, yy, "∞", ACCENT_HOVER, F_TITLE)
+            n = txt(bb(n)[2] + S(10), yy, "Vitalícia", TEXT, F_TITLE)
+            aviso, aviso_cor = "Sua key não tem prazo. É só usar.", MUTED
+        elif falta <= 0:
+            n = txt(ix, yy, "Venceu", RED, F_TITLE)
+            aviso, aviso_cor = "Fale com o Samufado pra renovar.", RED
+        else:
+            x = ix
+            f = int(falta)
+            for num, uni in ((str(f // 86400), "dias"), (f"{f % 86400 // 3600:02d}", "h"),
+                             (f"{f % 3600 // 60:02d}", "min"), (f"{f % 60:02d}", "s")):
+                n = txt(x, yy, num, cor, F_TITLE)
+                u = txt(bb(n)[2] + S(4), bb(n)[3] - S(7), uni, MUTED, F_SMALL, "sw")
+                x = bb(u)[2] + S(16)
+            aviso = "Tá acabando: fale com o Samufado pra renovar antes de vencer." if falta < 7 * 86400 else ""
+            aviso_cor = cor
+        yy = bb(n)[3] + S(12)
+        if d and not vitalicia and ativada and vence > ativada:
+            total = vence - ativada
+            resta = min(1.0, max(0.0, (falta or 0) / total))
+            hb = S(8)
+            round_rect(sky, ix, yy, ix + iw, yy + hb, hb / 2, fill=FIELD, outline="", tags=tags)
+            if resta > 0:
+                round_rect(sky, ix, yy, ix + max(hb, iw * resta), yy + hb, hb / 2,
+                           fill=RED if falta <= 0 else cor, outline="", tags=tags)
+            yy += hb + S(8)
+        if ativada:
+            txt(ix, yy, f"Ativada em {time.strftime('%d/%m/%Y', time.localtime(ativada))}", MUTED, F_SMALL)
+        if vence:
+            lt = time.localtime(vence)
+            vtxt = f"Vence {self.DIAS_SEMANA[lt.tm_wday]}, {time.strftime('%d/%m/%Y às %H:%M', lt)}"
+        else:
+            vtxt = "Não vence nunca"
+        yy = bb(txt(ix + iw, yy, vtxt, MUTED, F_SMALL, "ne"))[3]
+        if aviso:
+            yy = bb(txt(ix, yy + S(10), aviso, aviso_cor, F_SMALL, width=iw))[3]
+        y = yy + P
+        panels.append((px, top, px + cw, y, S(16)))
+
+        # ---------- uso ----------
+        if p:
+            top = y + gap
+            sp = S(10)
+            tw = (cw - 2 * sp) / 3
+            mins = int(p.get("tempoMin") or 0)
+            dur = f"{mins // 60} h {mins % 60:02d} min" if mins >= 60 else f"{mins} min"
+            criada = p.get("criada") or 0
+            tiles = (("Vezes que abriu", f"{int(p.get('aberturas') or 0):,}".replace(",", ".")),
+                     ("Tempo com o CL ligado", dur),
+                     ("Key criada em", time.strftime("%d/%m/%Y", time.localtime(criada / 1000)) if criada else "—"))
+            bot = top
+            for i, (lab, val) in enumerate(tiles):
+                x1 = px + i * (tw + sp)
+                lb = txt(x1 + S(14), top + S(12), lab, MUTED, F_SMALL, width=tw - S(28))
+                bot = max(bot, bb(txt(x1 + S(14), bb(lb)[3] + S(4), val, TEXT, F_H2))[3] + S(12))
+            for i in range(3):
+                x1 = px + i * (tw + sp)
+                panels.append((x1, top, x1 + tw, bot, S(14)))
+            y = bot
+
+        # ---------- detalhes ----------
+        top = y + gap
+        yy = bb(txt(ix, top + P, "Detalhes", TEXT, F_LABEL))[3] + S(10)
+        vx = ix + S(150)
+
+        def row(lab, val, mono=False):
+            nonlocal yy
+            l_ = txt(ix, yy, lab, MUTED, F_BODY)
+            v_ = txt(vx, yy, val, TEXT, F_MONO if mono else F_BODY, width=iw - S(150))
+            yy = max(bb(l_)[3], bb(v_)[3]) + S(7)
+            return v_
+
+        mostrar = self._pf_show_key and ks
+        v = row("Key", ks if mostrar else f"CL-•••••-•••••-•••••-{final}", mono=True)
+        if ks:
+            ly = (bb(v)[1] + bb(v)[3]) / 2
+            m = CText(sky, "Esconder" if mostrar else "Mostrar", ACCENT_HOVER, F_SMALL_B, "w", tags=tags)
+            m.place(bb(v)[2] + S(12), ly)
+            self._link(m, self._pf_mostrar)
+            c = CText(sky, "Copiar", ACCENT_HOVER, F_SMALL_B, "w", tags=tags)
+            c.place(bb(m.id)[2] + S(12), ly)
+            self._link(c, self._pf_copiar)
+        hw = lic_hwid()
+        row("Computador", f"Presa a este PC ({hw[:8]})")
+        row("Versão do CL", f"v{APP_VERSION}")
+        uc = Licenca.ultima_checagem()
+        row("Última checagem", self._ha(agora - uc) if uc else "—")
+        ate = d.get("ate") if d else None
+        row("Roda sem internet até", time.strftime("%d/%m às %H:%M", time.localtime(ate / 1000)) if ate else "—")
+        yy += S(6)
+        win(self.w_pf_check, ix - S(4), yy, S(170), S(48))
+        yy += S(48)
+        if self._pf_msg:
+            yy = bb(txt(ix, yy + S(6), self._pf_msg[0], self._pf_msg[1], F_SMALL, width=iw))[3]
+        yy = bb(txt(ix, yy + S(12), "O CL confere a key sozinho de hora em hora. Pra renovar, aumentar o plano ou "
+                                    "trocar de PC, fale com o Samufado.", MUTED, F_SMALL, width=iw))[3]
+        y = yy + P
+        panels.append((px, top, px + cw, y, S(16)))
+
+    # ---------- erro e crash (o mesmo cartão nos 3 apps) ----------
+    def _erro_tk(self, exc, val, tb):
+        self._erro_mostrar(val, "".join(traceback.format_exception(exc, val, tb)))
+
+    def _erro_thread(self, args):
+        if args.exc_type is SystemExit:
+            return
+        tb = "".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback))
+        self.events.put(("erro", {"exc": args.exc_value, "tb": tb}))
+
+    @staticmethod
+    def _texto_ticket(tb):
+        return f"**CL v{APP_VERSION}** — erro em {time.strftime('%d/%m/%Y %H:%M')}\n```\n{tb[-1500:]}\n```"
+
+    def _erro_mostrar(self, exc, tb):
+        log_cl("Erro não tratado: " + tb.strip())
+        try:
+            os.makedirs(APP_DIR, exist_ok=True)
+            with open(os.path.join(APP_DIR, "ultimo-erro.txt"), "w", encoding="utf-8") as f:
+                f.write(self._texto_ticket(tb))
+        except OSError:
+            pass
+        if self._saindo_update or self._erro_cover is not None or time.time() - self._erro_ultimo < 30:
+            return
+        self._erro_ultimo = time.time()
+        try:
+            cover = tk.Frame(self, bg=BG)
+            cover.place(x=0, y=0, relwidth=1, relheight=1)
+            cover.lift()
+            card = tk.Frame(cover, bg=INSET, highlightthickness=1, highlightbackground=LINE, padx=S(22), pady=S(20))
+            card.place(relx=0.5, rely=0.5, anchor="center")
+            topo = tk.Frame(card, bg=INSET)
+            topo.pack(anchor="w")
+            tk.Label(topo, image=self._icon_small(), bg=INSET).pack(side="left", padx=(0, S(10)))
+            tt = tk.Frame(topo, bg=INSET)
+            tt.pack(side="left")
+            tk.Label(tt, text="O CL deu um erro", bg=INSET, fg=TEXT, font=F_H2, anchor="w").pack(anchor="w")
+            tk.Label(tt, text="Já anotei o que aconteceu. Dá pra continuar usando.", bg=INSET, fg=MUTED,
+                     font=F_SMALL, anchor="w").pack(anchor="w")
+            curto = f"{type(exc).__name__}: {exc}"[:300]
+            tk.Label(card, text=curto, bg=FIELD, fg=RED, font=F_MONO, anchor="w", justify="left",
+                     wraplength=S(360), padx=S(12), pady=S(10)).pack(fill="x", pady=(S(14), 0))
+            tk.Label(card, text="Se continuar acontecendo, clique em Copiar erro e mande pro Samufado no ticket.",
+                     bg=INSET, fg=FAINT, font=F_SMALL, anchor="w", justify="left",
+                     wraplength=S(360)).pack(anchor="w", pady=(S(10), 0))
+            bts = tk.Frame(card, bg=INSET)
+            bts.pack(anchor="w", pady=(S(16), 0))
+
+            def fechar():
+                cover.destroy()
+                self._erro_cover = None
+
+            def copiar():
+                try:
+                    self.clipboard_clear()
+                    self.clipboard_append(self._texto_ticket(tb))
+                    b1.config(text="Copiado!")
+                except tk.TclError:
+                    pass
+
+            def pasta():
+                try:
+                    os.makedirs(APP_DIR, exist_ok=True)
+                    os.startfile(APP_DIR)
+                except OSError:
+                    pass
+            b1 = self._botao_simples(bts, "Copiar erro", copiar, primary=True)
+            self._botao_simples(bts, "Abrir pasta", pasta)
+            self._botao_simples(bts, "Continuar", fechar)
+            self._erro_cover = cover
+        except Exception:
+            self._erro_cover = None
+
+    def _botao_simples(self, parent, text, cmd, primary=False):
+        bg, fg, hov = (TEXT, "#0b0b0d", "#ffffff") if primary else (FIELD, TEXT, LINE)
+        b = tk.Label(parent, text=text, bg=bg, fg=fg, font=F_LABEL, padx=S(14), pady=S(8), cursor="hand2")
+        b.pack(side="left", padx=(0, S(8)))
+        b.bind("<Button-1>", lambda e: cmd())
+        b.bind("<Enter>", lambda e: b.config(bg=hov))
+        b.bind("<Leave>", lambda e: b.config(bg=bg))
+        return b
+
     def _on_close(self):
+        if Licenca.atual is not None and not self._saindo_update:
+            t = threading.Thread(target=lambda: Licenca.ping("fechou", timeout=1.5), daemon=True)
+            t.start()
+            t.join(1.6)
         if self.run and self.run["deleted"]:
             self.run["finished"] = time.time()
             self.run["status"] = "parado"
@@ -3556,6 +4317,12 @@ class App(tk.Tk):
                     self._pick_channels(d)
                 elif kind == "updated":
                     self._updated(d)
+                elif kind == "ativou":
+                    self._ativou(d)
+                elif kind == "lic":
+                    self._lic_resultado(d)
+                elif kind == "erro":
+                    self._erro_mostrar(d["exc"], d["tb"])
                 elif kind == "close_plan":
                     self._close_plan(d)
                 elif kind == "srv_data":
