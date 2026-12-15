@@ -136,12 +136,12 @@ def yield_wait(seconds):
 
 # ---------- worker ----------
 # ---------- versão e atualização automática ----------
-APP_VERSION = "2.4.1"
+APP_VERSION = "2.4.2"
 # onde ficam as versões novas (repositório público no GitHub). Vazio = não procura atualização.
 UPDATE_BASE = "https://raw.githubusercontent.com/Samufado/cl/main/"
 # de onde vem a versão nova, igual nos 3 apps (Mira, Otimizador, CL): o site, sem cache. O versao.json do GitHub
 # fica até 5 min em cache (e o "?t=" não fura). Se o site cair, lê do GitHub.
-VERSAO_SITE = "https://samufado.vercel.app/api/apps/cl/versao"
+VERSAO_SITE = "https://samufado.painel-staff.workers.dev/api/apps/cl/versao"
 
 
 def ver_tuple(v):
@@ -1314,8 +1314,8 @@ CONSENT_FILE = os.path.join(APP_DIR, "aceite.txt")
 # O servidor (Site Samufado, /api/cl/licenca e /ping) prende cada key no 1º PC que ativar e devolve um token
 # ASSINADO. Aqui só tem a chave pública: dá pra conferir o token, mas não dá pra fabricar um. O token só vale
 # neste PC (leva o HWID), só no CL (p = "cl") e por 3 dias sem internet. Keys do CL começam com CL-.
-LIC_SERVIDOR = "https://samufado.vercel.app/api/cl/licenca"
-LIC_PING = "https://samufado.vercel.app/api/cl/ping"
+LIC_SERVIDOR = "https://samufado.painel-staff.workers.dev/api/cl/licenca"
+LIC_PING = "https://samufado.painel-staff.workers.dev/api/cl/ping"
 LIC_PREFIXO = "CL"
 LIC_EXEMPLO = "CL-XXXXX-XXXXX-XXXXX-XXXXX"
 # chave pública ECDSA P-256 (a privada fica só na Vercel) — a mesma do Mira e do Otimizador
@@ -1538,9 +1538,10 @@ class Licenca:
             cls.gravar(s)
             cls.atual = d
             return cls.OK, ""
-        # 429 e 5xx não são culpa da key: "sem conexão" (não derruba quem já tem licença)
-        if code == 429 or code >= 500:
-            return cls.SEM_CONEXAO, j.get("msg") or "Servidor ocupado. Tente de novo em instantes."
+        # Só o NOSSO servidor recusa key, e sempre manda o campo "erro". 429, 5xx ou resposta sem "erro"
+        # (ex.: 402 da Vercel com a conta pausada, 15/12/2026) = "sem conexão": não derruba quem já tem licença.
+        if code == 429 or code >= 500 or not j.get("erro"):
+            return cls.SEM_CONEXAO, j.get("msg") or "Servidor de keys fora do ar. Tente de novo em instantes."
         return cls.RECUSADA, j.get("msg") or "Key recusada."
 
     @classmethod
