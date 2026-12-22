@@ -20,8 +20,10 @@ import time
 import traceback
 import tkinter as tk
 import tkinter.font as tkfont
+from tkinter import filedialog
 from tkinter import messagebox
 import urllib.error
+import urllib.parse
 import urllib.request
 
 API = "https://discord.com/api/v9"
@@ -136,7 +138,7 @@ def yield_wait(seconds):
 
 # ---------- worker ----------
 # ---------- versão e atualização automática ----------
-APP_VERSION = "2.4.2"
+APP_VERSION = "2.4.3"
 # onde ficam as versões novas (repositório público no GitHub). Vazio = não procura atualização.
 UPDATE_BASE = "https://raw.githubusercontent.com/Samufado/cl/main/"
 # de onde vem a versão nova, igual nos 3 apps (Mira, Otimizador, CL): o site, sem cache. O versao.json do GitHub
@@ -312,15 +314,28 @@ class SearchUnavailable(Exception):
     pass
 
 
+TIPOS = {"": "Todas", "file": "Com arquivo", "link": "Com link"}
+
+
+def filtro_txt(texto, tem):
+    """O filtro em palavras, pro histórico e pra prévia ("" = sem filtro)."""
+    p = [f"com \"{texto}\""] if texto else []
+    if tem:
+        p.append("só " + TIPOS[tem].lower())
+    return ", ".join(p)
+
+
 class Worker(threading.Thread):
     """Procura as suas mensagens, mostra a prévia, espera a confirmação e apaga das mais novas para as
     mais antigas.
 
     limit    — para depois de apagar essa quantidade (None = todas)
     until_ms — não apaga nada mais antigo que essa data (None = desde o começo)
+    texto    — só as que têm esse trecho, sem ligar pra maiúscula ("" = qualquer uma)
+    tem      — "file" só com arquivo, "link" só com link ("" = qualquer uma)
     """
 
-    def __init__(self, token, channel_id, delay, events, limit=None, until_ms=None):
+    def __init__(self, token, channel_id, delay, events, limit=None, until_ms=None, texto="", tem=""):
         super().__init__(daemon=True)
         import random
         self.rnd = random.Random()
@@ -330,6 +345,8 @@ class Worker(threading.Thread):
         self.events = events
         self.limit = limit
         self.until_ms = until_ms
+        self.texto, self.tem = texto.strip(), tem
+        self.vistas = set()                # ids que já passaram por _delete_msg
         self.stop_flag = threading.Event()
         self.confirm = threading.Event()   # a pessoa clicou em "Confirmar e apagar"
         self.paused = threading.Event()    # ligado = pausado
@@ -343,6 +360,17 @@ class Worker(threading.Thread):
 
     def _done(self):
         return self.stop_flag.is_set() or (self.limit is not None and self.deleted >= self.limit)
+
+    def _casa(self, m):
+        """Passa no filtro? A busca do Discord é aproximada; quem decide o que é apagado é esta conferência."""
+        c = m.get("content") or ""
+        if self.texto and self.texto.casefold() not in c.casefold():
+            return False
+        if self.tem == "file":
+            return bool(m.get("attachments"))
+        if self.tem == "link":
+            return re.search(r"https?://\S", c, re.I) is not None
+        return True
 
     def _wait_confirm(self):
         while not self.stop_flag.is_set():
@@ -389,6 +417,8 @@ class Worker(threading.Thread):
             elif self.deleted == 0 and self.skipped == 0:
                 kind = "vazio"
                 text = "Nenhuma mensagem sua nesse período." if self.until_ms else f"Nenhuma mensagem sua {self.WHERE}."
+                if self.texto or self.tem:
+                    text = text[:-1] + " com esse filtro."
             else:
                 kind, text = "ok", f"Pronto! {self.deleted} mensagens apagadas."
                 if self.skipped:
@@ -432,6 +462,9 @@ class Worker(threading.Thread):
     def _delete_msg(self, m):
         if m.get("type", 0) not in DELETABLE_TYPES:
             return  # mensagem de sistema (entrou na call, fixou mensagem…): não dá pra apagar
+        if m["id"] in self.vistas or not self._casa(m):
+            return
+        self.vistas.add(m["id"])
         self._wait_pause()
         if self.stop_flag.is_set():
             return
@@ -460,6 +493,10 @@ class Worker(threading.Thread):
         else:
             path = f"/channels/{self.channel_id}/messages/search?"
         path += f"author_id={self.me_id}&include_nsfw=true&sort_by=timestamp&sort_order={order}"
+        if self.texto:
+            path += f"&content={urllib.parse.quote(self.texto)}"
+        if self.tem:
+            path += f"&has={self.tem}"
         if max_id:
             path += f"&max_id={max_id}"
         if self.until_ms:
@@ -488,7 +525,8 @@ class Worker(threading.Thread):
                     seen.add(m["id"])
                     hits.append(m)
         hits.sort(key=lambda m: int(m["id"]), reverse=reverse)
-        return hits
+        self.fim_pagina = min((m["id"] for m in hits), key=int, default=None)   # daqui sai a próxima página
+        return [m for m in hits if self._casa(m)]
 
     RECENT_PAGES = 3   # lê direto do canal até 300 mensagens mais novas
 
@@ -509,7 +547,8 @@ class Worker(threading.Thread):
                     return found
                 if self.until_ms and snowflake_ms(m["id"]) < self.until_ms:
                     return found
-                if m.get("author", {}).get("id") == self.me_id and m.get("type", 0) in DELETABLE_TYPES:
+                if (m.get("author", {}).get("id") == self.me_id and m.get("type", 0) in DELETABLE_TYPES
+                        and self._casa(m)):
                     found.append(m)
             before = batch[-1]["id"]
         return found
@@ -558,14 +597,14 @@ class Worker(threading.Thread):
         self._delete_list(fresh)
         while not self._done() and indexed:
             hits = self._hits(res)
-            if not hits:
+            if not self.fim_pagina:
                 break
             for m in hits:
                 if self._done():
                     return
                 self._delete_msg(m)
             # próxima página: tudo que for mais antigo que a última vista
-            res = self._search(hits[-1]["id"])
+            res = self._search(self.fim_pagina)
         self._sweep_live()
 
     def _sweep_live(self):
@@ -613,8 +652,8 @@ class GuildWorker(Worker):
 
     WHERE = "nesse servidor"
 
-    def __init__(self, token, guild_id, name, keep, delay, events, limit=None, until_ms=None):
-        super().__init__(token, "", delay, events, limit, until_ms)
+    def __init__(self, token, guild_id, name, keep, delay, events, limit=None, until_ms=None, texto="", tem=""):
+        super().__init__(token, "", delay, events, limit, until_ms, texto, tem)
         self.guild_id, self.gname, self.keep = str(guild_id), name, set(keep or ())
 
     def _body(self):
@@ -639,7 +678,7 @@ class GuildWorker(Worker):
                     seen.add(m["id"])
                     mine.append(m)
         mine.sort(key=lambda m: int(m["id"]), reverse=True)
-        go = [m for m in mine if m.get("type", 0) in DELETABLE_TYPES and not self._kept(m, parents)]
+        go = [m for m in mine if m.get("type", 0) in DELETABLE_TYPES and not self._kept(m, parents) and self._casa(m)]
         return mine, go
 
     def _run_guild(self):
@@ -662,7 +701,7 @@ class GuildWorker(Worker):
         oldest = None
         if not self.keep and (not self.limit or self.limit >= total):
             try:
-                asc, _ = self._page(self._search(None, order="asc"))
+                _, asc = self._page(self._search(None, order="asc"))
                 oldest = snowflake_ms(asc[-1]["id"]) if asc else None
             except DiscordError:
                 pass
@@ -1990,6 +2029,17 @@ class App(tk.Tk):
         self.h_filter = T("Apaga das mais novas para as mais antigas e para ao chegar na quantidade ou na "
                           "data. Em branco, apaga tudo.", FAINT, F_SMALL, wrap=True, group=g)
 
+        self.l_texto = T("Só com o texto", TEXT, F_LABEL, group=g)
+        self.texto = Field(sky, placeholder="Qualquer texto")
+        self.w_texto = self._float(self.texto, g)
+        self.l_tipo = T("Tipo", TEXT, F_LABEL, group=g)
+        self.tipo, self.tipos = "", []
+        for k, nome in TIPOS.items():
+            t = T(nome, MUTED, F_SMALL_B, group=g)
+            self._link(t, lambda k=k: self._set_tipo(k))
+            self.tipos.append((k, t))
+        self._set_tipo("")
+
         self.l_delay = T("Intervalo entre mensagens", TEXT, F_LABEL, group=g)
         self.delay_lbl = T("1,5 s", ACCENT_HOVER, F_VALUE, "ne", group=g)
         self.delay = Slider(sky, 0.8, 5.0, 1.5, 0.1,
@@ -2099,6 +2149,8 @@ class App(tk.Tk):
         self.hdet.tag_config("att", foreground=ACCENT_HOVER)
         self.open_btn = Button(sky, "Abrir pasta", lambda: os.startfile(APP_DIR) if os.path.isdir(APP_DIR) else None,
                                kind="ghost")
+        self.save_btn = Button(sky, "Salvar em .txt", self._save_txt, kind="ghost")
+        self.w_save = self._float(self.save_btn, g)
         self.clear_btn = Button(sky, "Limpar histórico", self._clear_history, kind="danger")
         self.w_open = self._float(self.open_btn, g)
         self.w_clear = self._float(self.clear_btn, g)
@@ -2124,6 +2176,12 @@ class App(tk.Tk):
         self._pf_show_key = False
 
         sky.bind("<Configure>", lambda e: self._relayout(), add="+")
+
+    def _set_tipo(self, k):
+        self.tipo = k
+        for kk, t in self.tipos:
+            t._base = ACCENT_HOVER if kk == k else MUTED      # a cor que volta quando o mouse sai
+            t.config(fg=t._base)
 
     # ---------- telas ----------
     def show(self, screen):
@@ -2269,7 +2327,15 @@ class App(tk.Tk):
             y = self.l_until.place(ix + half + S(12), y) + S(6)
             win(self.w_limit, ix, y, half, S(46))
             win(self.w_until, ix + half + S(12), y, half, S(46))
-            y = self.h_filter.place(ix, y + S(46) + S(5), iw) + S(16)
+            y = self.h_filter.place(ix, y + S(46) + S(5), iw) + S(12)
+            self.l_texto.place(ix, y)
+            y = self.l_tipo.place(ix + half + S(12), y) + S(6)
+            win(self.w_texto, ix, y, half, S(46))
+            tx = ix + half + S(12)
+            for _k, t in self.tipos:
+                t.place(tx, y + S(14))
+                tx = sky.bbox(t.id)[2] + S(14)
+            y += S(46) + S(14)
             self.delay_lbl.place(ix + iw, y)
             y = self.l_delay.place(ix, y) + S(4)
             win(self.w_delay, ix, y, iw, S(30))
@@ -2391,8 +2457,9 @@ class App(tk.Tk):
             det_bottom = max(y + S(60), by - gap - S(12))
             win(self.w_hdet, px + S(12), y, cw - S(24), det_bottom - y)
             panels.append((px, top, px + cw, det_bottom + S(12), S(16)))
-            win(self.w_open, px - S(4), by, S(150), S(48))
-            win(self.w_clear, W - px + S(4) - S(180), by, S(180), S(48))
+            bw = (cw + S(8)) // 3
+            for i, w in enumerate((self.w_open, self.w_save, self.w_clear)):
+                win(w, px - S(4) + i * bw, by, bw, S(48))
 
         sky.set_panels(panels)
 
@@ -3136,6 +3203,8 @@ class App(tk.Tk):
         self.channel.set(g["id"])
         self.limit.set("")          # em massa é sempre tudo: senão não sai do servidor
         self.until.set("")
+        self.texto.set("")
+        self._set_tipo("")
         self.h_channel.config(text=self._guild_desc(self.chosen_guild), fg=ACCENT_HOVER)
         n = self.batch_total - len(self.batch)
         self.write(f"[{n}/{self.batch_total}] {g['name']}", ACCENT_HOVER)
@@ -3382,6 +3451,8 @@ class App(tk.Tk):
             parts.append(f"limite de {r['limit']}")
         if r.get("until"):
             parts.append(f"até {r['until']}")
+        if filtro_txt(r.get("texto"), r.get("tem")):
+            parts.append(filtro_txt(r.get("texto"), r.get("tem")))
         if r.get("status") != "ok":
             parts.append(STATUS_TXT.get(r.get("status"), r.get("status", "")))
         return ", ".join(parts)
@@ -3413,7 +3484,7 @@ class App(tk.Tk):
             self.sel_run = None
             self.hd_title.config(text="Mensagens apagadas")
             self.hd_resume.config(text="")
-            self.hd_sub.config(text="Escolha uma limpeza acima para ver o que foi apagado.")
+            self.hd_sub.config(text="Escolha uma limpeza acima para ver o que foi apagado.", fg=FAINT)
             self.hdet.config(state="normal")
             self.hdet.delete("1.0", "end")
             self.hdet.config(state="disabled")
@@ -3429,7 +3500,7 @@ class App(tk.Tk):
         can_resume = r.get("status") == "parado" and r is not self.run
         self.hd_resume.config(text="Continuar esta limpeza" if can_resume else "")
         self.hd_sub.config(text=f"{r.get('kind') or 'Conversa'} {r.get('channel_id')}{acc}. "
-                                f"{fmt_date(r['started'])}: {self._summary(r)}.")
+                                f"{fmt_date(r['started'])}: {self._summary(r)}.", fg=FAINT)
         d = self.hdet
         d.config(state="normal")
         d.delete("1.0", "end")
@@ -3463,9 +3534,41 @@ class App(tk.Tk):
         left = (r["limit"] - r.get("deleted", 0)) if r.get("limit") else None
         self.limit.set(str(left) if left and left > 0 else "")
         self.until.set(r.get("until") or "")
+        self.texto.set(r.get("texto") or "")
+        self._set_tipo(r.get("tem") or "")
         self.show("main")
         self.write("Pronto para continuar de onde parou: as mensagens já apagadas não aparecem de novo. "
                    "Clique em Procurar mensagens.", TEXT)
+
+    def _save_txt(self):
+        """Salva a limpeza escolhida num .txt. O arquivo sai sem criptografia: é a pessoa que escolhe onde fica."""
+        if self.sel_run is None or self.sel_run >= len(self.history["runs"]):
+            self.hd_sub.config(text="Escolha uma limpeza na lista de cima antes de salvar.", fg=YELLOW)
+            return
+        r = self.history["runs"][self.sel_run]
+        nome = re.sub(r'[\\/:*?"<>|\s]+', " ", r.get("name") or "conversa").strip() or "conversa"
+        arq = filedialog.asksaveasfilename(parent=self, title="Salvar mensagens apagadas", defaultextension=".txt",
+                                           initialfile=f"CL {nome} {time.strftime('%d-%m-%Y', time.localtime(r['started']))}.txt",
+                                           filetypes=[("Texto", "*.txt")])
+        if not arq:
+            return
+        try:
+            with open(arq, "w", encoding="utf-8-sig") as f:
+                f.write(self._run_txt(r))
+        except OSError as e:
+            self.hd_sub.config(text=f"Não deu pra salvar: {e}", fg=RED)
+            return
+        self.hd_sub.config(text="Salvo. Esse arquivo não é criptografado: quem abrir consegue ler.", fg=GREEN)
+        self._relayout()
+
+    def _run_txt(self, r):
+        linhas = [r.get("name") or "Conversa", f"{r.get('kind') or 'Conversa'} {r.get('channel_id')}",
+                  f"{fmt_date(r['started'])}: {self._summary(r)}", ""]
+        for m in r.get("messages") or []:
+            n = m.get("attachments") or 0
+            linhas.append(f"{fmt_date(m['sent'] / 1000)}  {(m.get('content') or '').strip()}"
+                          + (f"  [{n} anexo{'s' if n > 1 else ''}]" if n else ""))
+        return "\n".join(linhas) + "\n"
 
     def _clear_history(self):
         if self.phase != "idle":
@@ -3573,6 +3676,7 @@ class App(tk.Tk):
                 self.write("A data tem que ser de hoje para trás.", RED)
                 return
             until_s = time.strftime("%d/%m/%Y", st)
+        texto, tem = self.texto.get().strip(), self.tipo
 
         self.total = 0
         self.del_times = []
@@ -3588,15 +3692,15 @@ class App(tk.Tk):
         cg = self.chosen_guild if self.chosen_guild and self.chosen_guild["id"] == ch else None
         self.run = {"started": time.time(), "finished": None, "channel_id": ch,
                     "name": self.chosen[1] if self.chosen and self.chosen[0] == ch else ch, "kind": "",
-                    "account": f"@{user['username']}", "limit": limit, "until": until_s or None,
+                    "account": f"@{user['username']}", "limit": limit, "until": until_s or None, "texto": texto, "tem": tem,
                     "deleted": 0, "skipped": 0, "status": "rodando", "messages": []}
         self.delay_used = self.delay.value
         if cg:
             self.run.update(guild=True, kind="Servidor", keep=list(cg["keep"]), leave=cg["leave"])
             self.worker = GuildWorker(self.session["token"], ch, cg["name"], cg["keep"], self.delay.value,
-                                      self.events, limit, until_ms)
+                                      self.events, limit, until_ms, texto, tem)
         else:
-            self.worker = Worker(self.session["token"], ch, self.delay.value, self.events, limit, until_ms)
+            self.worker = Worker(self.session["token"], ch, self.delay.value, self.events, limit, until_ms, texto, tem)
         self.worker.start()
 
     def stop(self):
@@ -3662,7 +3766,9 @@ class App(tk.Tk):
                 self.write(f"Atenção: com essa limpeza você passa de {DAILY_SAFE} mensagens apagadas hoje "
                            f"({today} já foram). Muita coisa num dia só aumenta o risco de o Discord "
                            "travar a conta. Dá pra usar Quantidade para dividir em vários dias.", YELLOW)
-            self.write(f"Prévia: {count} mensagens suas{extra} em {name}" + (f", {when}." if when else ".")
+            filtro = filtro_txt(self.run.get("texto"), self.run.get("tem")) if self.run else ""
+            self.write(f"Prévia: {'até ' if filtro else ''}{count} mensagens suas{extra} em {name}"
+                       + (f", {filtro}" if filtro else "") + (f", {when}." if when else ".")
                        + " Confira e clique em Confirmar e apagar.", TEXT)
         else:
             self.set_number(0, instant=True)
@@ -3708,14 +3814,14 @@ class App(tk.Tk):
             self._render_history()
         if r and r.get("guild") and r.get("leave"):     # limpeza de servidor que pediu pra sair no final
             g = {"id": r["channel_id"], "name": r.get("name") or r["channel_id"]}
-            if complete and self.session:
+            if complete and self.session and not (r.get("texto") or r.get("tem")):
                 self.write(f"A limpeza do servidor terminou. Saindo de {g['name']}…", MUTED)
                 self.sv["lphase"] = "saindo"
                 self._srv_leave(g)
             elif self.batch is not None:
                 pass
             elif kind not in ("cancelado", "erro"):
-                self.write("Não saí do servidor porque a limpeza não foi até o fim (parou ou bateu na Quantidade). "
+                self.write("Não saí do servidor porque a limpeza não apagou tudo (parou, bateu na Quantidade ou tinha filtro). "
                            "Quando apagar tudo, dá pra sair pela aba Servidores.", YELLOW)
         if self.batch is not None and r and r.get("guild") and self.batch_cur \
                 and self.batch_cur["id"] == r["channel_id"]:

@@ -1,7 +1,7 @@
 {
-  "versao": "2.4.2",
-  "arquivo": "versoes/CL-2.4.2.pyw",
-  "sha256": "6fc286fdb25eb27a38c9df415a65c0128a8b4395caeb1284ad92bddf3090ee61",
-  "novidades": "Servidor novo: a key e as atualizações voltaram a funcionar",
-  "data": "2026-12-15"
+  "versao": "2.4.3",
+  "arquivo": "versoes/CL-2.4.3.pyw",
+  "sha256": "54ccda3757147922479102c71d210efd3e898f3f889a1a7a6e834b247a7ea532",
+  "novidades": "Filtros: só com um texto, com arquivo ou com link. Histórico em .txt",
+  "data": "2026-12-21"
 }
