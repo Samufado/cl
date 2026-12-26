@@ -138,7 +138,7 @@ def yield_wait(seconds):
 
 # ---------- worker ----------
 # ---------- versão e atualização automática ----------
-APP_VERSION = "2.4.3"
+APP_VERSION = "2.4.4"
 # onde ficam as versões novas (repositório público no GitHub). Vazio = não procura atualização.
 UPDATE_BASE = "https://raw.githubusercontent.com/Samufado/cl/main/"
 # de onde vem a versão nova, igual nos 3 apps (Mira, Otimizador, CL): o site, sem cache. O versao.json do GitHub
@@ -723,6 +723,43 @@ class GuildWorker(Worker):
             mine, go = self._page(self._search(None))
             if not go:
                 return
+
+
+# ---------- guardar no PC (quem abre pelo zip ou pelo Downloads perde o app e tem que extrair de novo) ----------
+EXE = "Abrir CL.exe"
+
+
+def pasta_pacote():
+    """A pasta do "Abrir CL.exe" (o app fica em arquivos\\app dentro dela)."""
+    return os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+def pasta_fixa():
+    return os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "Programs", "CL")
+
+
+def guardado():
+    return os.path.normcase(pasta_pacote()) == os.path.normcase(pasta_fixa())
+
+
+def guardar_no_pc(mesa=None):
+    """Copia o pacote pra pasta fixa e põe um atalho na Área de Trabalho. Só copia o que é do pacote."""
+    de, para = pasta_pacote(), pasta_fixa()
+    if not guardado():
+        os.makedirs(para, exist_ok=True)
+        for nome in os.listdir(de):
+            a, b = os.path.join(de, nome), os.path.join(para, nome)
+            if nome == "arquivos":
+                shutil.copytree(a, b, dirs_exist_ok=True)
+            elif nome in (EXE, "LEIA-ME.txt") or re.fullmatch(r"(python\d+|vcruntime140(_1)?)\.dll|python\d+\._pth", nome):
+                shutil.copy2(a, b)
+    ps = ("$ErrorActionPreference='Stop'; $m=$env:CL_MESA; if(!$m){$m=[Environment]::GetFolderPath('Desktop')}; "
+          "$s=(New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $m 'CL.lnk')); "
+          "$s.TargetPath=Join-Path $env:CL_PASTA $env:CL_EXE; $s.WorkingDirectory=$env:CL_PASTA; "
+          "$s.IconLocation=Join-Path $env:CL_PASTA 'arquivos\\app\\icone.ico'; $s.Save()")
+    subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], check=True, timeout=40,
+                   capture_output=True, creationflags=0x08000000,
+                   env={**os.environ, "CL_PASTA": para, "CL_EXE": EXE, "CL_MESA": mesa or ""})
 
 
 # ---------- interface ----------
@@ -1828,6 +1865,7 @@ class App(tk.Tk):
         self._build()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(100, self._poll)
+        self._guardando, self._atalho_cover = False, None
         self.update_pending = None    # versão nova já instalada, esperando a hora de reabrir
         self._update_warned = False
         self._saindo_update = False
@@ -3860,7 +3898,7 @@ class App(tk.Tk):
 
     def _can_restart(self):
         """Só reabre parado: nunca no meio de uma limpeza nem com o token digitado pela metade."""
-        if self.phase != "idle" or self.closer or self.sv["lphase"] == "saindo":
+        if self._guardando or self.phase != "idle" or self.closer or self.sv["lphase"] == "saindo":
             return False
         if self.screen == "login" and self.lg_token.get().strip():
             return False
@@ -4000,6 +4038,7 @@ class App(tk.Tk):
         ev = "vivo" if self._veio_de_update else "abriu"     # voltar de atualização não conta como "abriu"
         threading.Thread(target=lambda: Licenca.ping(ev), daemon=True).start()
         self._lic_ultima = self._lic_relogio = time.time()
+        self.after(4000, self._oferecer_atalho)
         self.after(3000, self._lic_checar)                   # confere a key no servidor logo ao abrir
         self.after(60 * 1000, self._lic_tick)
         self.after(2 * 60 * 1000, self._vivo_tick)
@@ -4344,6 +4383,72 @@ class App(tk.Tk):
         except Exception:
             self._erro_cover = None
 
+    # ---------- guardar no PC (igual ao Fake Voice) ----------
+    def _oferecer_atalho(self):
+        """Uma vez só, e só pelo pacote: guarda o app numa pasta fixa e cria o atalho."""
+        marca = os.path.join(APP_DIR, "atalho.txt")
+        if not getattr(sys, "_cl_pacote", False) or guardado() or os.path.exists(marca):
+            return
+        if (self.update_pending or self._erro_cover is not None or self.screen in ("key", "consent")
+                or not self._can_restart()):
+            self.after(5000, self._oferecer_atalho)
+            return
+        try:
+            os.makedirs(APP_DIR, exist_ok=True)
+            with open(marca, "w", encoding="utf-8") as f:
+                f.write("perguntei")
+        except OSError:
+            return
+        self._atalho_cartao("Guardar o CL neste PC?",
+                            "Ele cria um atalho na Área de Trabalho, e você não precisa mais extrair o zip pra abrir.",
+                            (("Criar atalho", self._guardar), ("Agora não", None)))
+
+    def _atalho_cartao(self, titulo, texto, botoes=()):
+        """Cartão por cima de tudo, no mesmo visual do cartão de erro. Clicar num botão fecha ele."""
+        self._atalho_fechar()
+        cover = self._atalho_cover = tk.Frame(self, bg=BG)
+        cover.place(x=0, y=0, relwidth=1, relheight=1)
+        cover.lift()
+        card = tk.Frame(cover, bg=INSET, highlightthickness=1, highlightbackground=LINE, padx=S(22), pady=S(20))
+        card.place(relx=0.5, rely=0.5, anchor="center")
+        tk.Label(card, text=titulo, bg=INSET, fg=TEXT, font=F_H2).pack(anchor="w")
+        tk.Label(card, text=texto, bg=INSET, fg=MUTED, font=F_SMALL, justify="left",
+                 wraplength=S(360)).pack(anchor="w", pady=(S(4), 0))
+        if botoes:
+            bts = tk.Frame(card, bg=INSET)
+            bts.pack(anchor="w", pady=(S(16), 0))
+            for i, (nome, acao) in enumerate(botoes):
+                self._botao_simples(bts, nome, lambda a=acao: (self._atalho_fechar(), a and a()), primary=i == 0)
+
+    def _atalho_fechar(self):
+        if self._atalho_cover is not None:
+            self._atalho_cover.destroy()
+            self._atalho_cover = None
+
+    def _guardar(self):
+        self._guardando = True          # não se atualiza no meio da cópia
+        self._atalho_cartao("Criando o atalho...", "Leva alguns segundos.")
+
+        def fazer():
+            try:
+                guardar_no_pc()
+                self.events.put(("guardado", None))
+            except Exception as e:
+                log_cl(f"Atalho: {type(e).__name__}: {e}")
+                try:
+                    os.remove(os.path.join(APP_DIR, "atalho.txt"))      # pergunta de novo na próxima vez
+                except OSError:
+                    pass
+                self.events.put(("guardado", e))
+        threading.Thread(target=fazer, daemon=True).start()
+
+    def _guardou(self, erro):
+        self._guardando = False
+        if erro:
+            self._atalho_cartao("Não deu pra criar o atalho", "O CL continua funcionando por esta pasta.", (("Continuar", None),))
+        else:
+            self._atalho_cartao("Atalho criado", "Da próxima vez, abra o CL pela Área de Trabalho.", (("Continuar", None),))
+
     def _botao_simples(self, parent, text, cmd, primary=False):
         bg, fg, hov = (TEXT, "#0b0b0d", "#ffffff") if primary else (FIELD, TEXT, LINE)
         b = tk.Label(parent, text=text, bg=bg, fg=fg, font=F_LABEL, padx=S(14), pady=S(8), cursor="hand2")
@@ -4431,6 +4536,8 @@ class App(tk.Tk):
                     self._ativou(d)
                 elif kind == "lic":
                     self._lic_resultado(d)
+                elif kind == "guardado":
+                    self._guardou(d)
                 elif kind == "erro":
                     self._erro_mostrar(d["exc"], d["tb"])
                 elif kind == "close_plan":
