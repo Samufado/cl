@@ -138,7 +138,7 @@ def yield_wait(seconds):
 
 # ---------- worker ----------
 # ---------- versão e atualização automática ----------
-APP_VERSION = "2.4.4"
+APP_VERSION = "2.4.5"
 # onde ficam as versões novas (repositório público no GitHub). Vazio = não procura atualização.
 UPDATE_BASE = "https://raw.githubusercontent.com/Samufado/cl/main/"
 # de onde vem a versão nova, igual nos 3 apps (Mira, Otimizador, CL): o site, sem cache. O versao.json do GitHub
@@ -1502,23 +1502,68 @@ class Licenca:
     def _arquivo():
         return os.path.join(APP_DIR, "licenca.json")
 
-    @classmethod
-    def ler(cls):
+    # Antes o licenca.json era regravado por cima: se o PC desligava no meio, a key sumia e o app pedia de novo
+    # (28/12/2026). Agora grava num arquivo novo e troca, e guarda uma reserva. Igual nos 4 apps (Comum\ArquivoSeguro.cs).
+    _trava = threading.RLock()     # a janela e as checagens de fundo mexem no mesmo arquivo
+    _ultimo = None                 # último conteúdo bom, com o app aberto
+
+    @staticmethod
+    def _reserva():
+        return os.path.join(APP_DIR, "licenca-reserva.json")
+
+    @staticmethod
+    def _abrir(arquivo):
+        """None se o arquivo não existir, estiver cortado ou sem key."""
         try:
-            with open(cls._arquivo(), encoding="utf-8") as f:
+            with open(arquivo, encoding="utf-8") as f:
                 d = json.load(f)
-            return d if isinstance(d, dict) else None
+            return d if isinstance(d, dict) and d.get("key") else None
         except (OSError, ValueError):
             return None
 
+    @staticmethod
+    def _trocar(arquivo, texto):
+        os.makedirs(APP_DIR, exist_ok=True)
+        novo = f"{arquivo}.{os.getpid()}.tmp"
+        try:
+            with open(novo, "w", encoding="utf-8") as f:
+                f.write(texto)
+                f.flush()
+                os.fsync(f.fileno())
+            for i in range(6):
+                try:
+                    os.replace(novo, arquivo)
+                    return
+                except PermissionError:                      # antivírus ou outra cópia do app com o arquivo aberto
+                    if i == 5:
+                        raise
+                    time.sleep(0.04)
+        finally:
+            try:
+                os.remove(novo)
+            except OSError:
+                pass
+
+    @classmethod
+    def ler(cls):
+        with cls._trava:
+            return cls._abrir(cls._arquivo()) or cls._abrir(cls._reserva()) or (dict(cls._ultimo) if cls._ultimo else None)
+
     @classmethod
     def gravar(cls, d):
-        try:
-            os.makedirs(APP_DIR, exist_ok=True)
-            with open(cls._arquivo(), "w", encoding="utf-8") as f:
-                json.dump(d, f)
-        except OSError:
-            pass
+        with cls._trava:
+            cls._ultimo = dict(d)
+            texto = json.dumps(d)
+            try:
+                cls._trocar(cls._arquivo(), texto)
+            except OSError as e:
+                log_cl(f"Licença (gravar): {e}")
+            r = cls._abrir(cls._reserva()) or {}
+            if r.get("key") != d.get("key") or r.get("token") != d.get("token"):
+                try:
+                    cls._trocar(cls._reserva(), texto)
+                except OSError as e:
+                    log_cl(f"Licença (reserva): {e}")
 
     @classmethod
     def key_salva(cls):
@@ -1560,21 +1605,25 @@ class Licenca:
 
     @classmethod
     def carregar_local(cls):
-        cls.atual = None
+        with cls._trava:
+            cls.atual = cls._ler_valida()
+            return cls.atual is not None
+
+    @classmethod
+    def _ler_valida(cls):
         s = cls.ler()
         if not s or not s.get("token"):
-            return False
+            return None
         agora = int(time.time() * 1000)
         if s.get("visto", 0) > 0 and agora < s["visto"] - 3_600_000:
-            return False                                     # relógio voltou: pede checagem online
+            return None                                      # relógio voltou: pede checagem online
         d, _m = cls.conferir(s["token"], agora)
         if d is None:
-            return False
-        cls.atual = d
+            return None
         if agora > s.get("visto", 0):
             s["visto"] = agora
             cls.gravar(s)
-        return True
+        return d
 
     @staticmethod
     def _post(url, corpo, timeout):
@@ -1608,11 +1657,12 @@ class Licenca:
                        "e confira o fuso.") if motivo in ("relogio", "offline", "vencida") \
                     else "O servidor respondeu algo inválido. Atualize o CL."
                 return cls.RECUSADA, f"{txt} (código: {motivo})"
-            s = cls.ler() or {}
-            s["perfil"] = j.get("perfil") or (s.get("perfil") if s.get("key") == key else None)
-            s.update(key=key, token=j["token"], visto=max(s.get("visto", 0), agora), checado=agora)
-            cls.gravar(s)
-            cls.atual = d
+            with cls._trava:
+                s = cls.ler() or {}
+                s["perfil"] = j.get("perfil") or (s.get("perfil") if s.get("key") == key else None)
+                s.update(key=key, token=j["token"], visto=max(s.get("visto", 0), agora), checado=agora)
+                cls.gravar(s)
+                cls.atual = d
             return cls.OK, ""
         # Só o NOSSO servidor recusa key, e sempre manda o campo "erro". 429, 5xx ou resposta sem "erro"
         # (ex.: 402 da Vercel com a conta pausada, 15/12/2026) = "sem conexão": não derruba quem já tem licença.
@@ -1629,11 +1679,12 @@ class Licenca:
             return cls.RECUSADA, "Sem key."
         st, msg = cls.ativar(k)
         if st == cls.RECUSADA:
-            cls.atual = None
-            s = cls.ler()
-            if s:
-                s["token"] = ""                              # a key fica salva pra não ter que colar de novo
-                cls.gravar(s)
+            with cls._trava:
+                cls.atual = None
+                s = cls.ler()
+                if s:
+                    s["token"] = ""                          # a key fica salva pra não ter que colar de novo
+                    cls.gravar(s)
         elif st == cls.SEM_CONEXAO:
             cls.carregar_local()                             # continua valendo até o "ate" do token
         return st, msg

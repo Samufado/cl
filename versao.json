@@ -1,7 +1,7 @@
 {
-  "versao": "2.4.4",
-  "arquivo": "versoes/CL-2.4.4.pyw",
-  "sha256": "8fd9ac5ec7ebdd1c88244c63395a312ef60fbe65ddb2a65053abb53b18f298cb",
-  "novidades": "Agora o CL cria um atalho na Área de Trabalho, pra você não precisar extrair o zip toda hora.",
-  "data": "2026-12-26"
+  "versao": "2.4.5",
+  "arquivo": "versoes/CL-2.4.5.pyw",
+  "sha256": "860bad7c94929c1d6e428e9e5ede8cb99d26cc39d5a357c27582803d2fff0ac3",
+  "novidades": "A key não some mais do PC: se o arquivo dela estragar, o CL recupera sozinho.",
+  "data": "2026-12-28"
 }
