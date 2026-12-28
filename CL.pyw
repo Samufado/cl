@@ -140,7 +140,7 @@ def yield_wait(seconds):
 
 # ---------- worker ----------
 # ---------- versão e atualização automática ----------
-APP_VERSION = "2.4.6"
+APP_VERSION = "2.4.7"
 # onde ficam as versões novas (repositório público no GitHub). Vazio = não procura atualização.
 UPDATE_BASE = "https://raw.githubusercontent.com/Samufado/cl/main/"
 # de onde vem a versão nova, igual nos 3 apps (Mira, Otimizador, CL): o site, sem cache. O versao.json do GitHub
@@ -2322,7 +2322,7 @@ class App(tk.Tk):
                          "os Termos do Discord e pode dar ban: use só com quem topa a brincadeira.",
                          FAINT, F_SMALL, wrap=True, group=g)
         self.l_md_texto = T("Mensagem", TEXT, F_LABEL, group=g)
-        self.md_texto = Field(sky, placeholder="macaco")
+        self.md_texto = Field(sky, placeholder="Escreva a mensagem")
         self.w_md_texto = self._float(self.md_texto, g)
         self.l_md_vezes = T("Vezes", TEXT, F_LABEL, group=g)
         self.md_vezes = Field(sky, placeholder=f"1 a {MANDAR_MAX}")

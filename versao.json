@@ -1,7 +1,7 @@
 {
-  "versao": "2.4.6",
-  "arquivo": "versoes/CL-2.4.6.pyw",
-  "sha256": "935ab409a0e91e5efa27c6d137b8029c35109017a069b9da1980aa20e4c722f3",
-  "novidades": "Aba nova \"Mandar\": manda a mesma mensagem até 10 vezes pra um amigo. Ideia do Theus.",
+  "versao": "2.4.7",
+  "arquivo": "versoes/CL-2.4.7.pyw",
+  "sha256": "29125d863c0d6f4f61620e5296f5eb32ea8d121a0672b99607683a5f67c62cdb",
+  "novidades": "Ajuste no texto de exemplo da aba Mandar.",
   "data": "2026-12-28"
 }
