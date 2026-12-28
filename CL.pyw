@@ -92,7 +92,7 @@ class DiscordError(Exception):
     pass
 
 
-def request(method, path, token, data=None):
+def request(method, path, token, data=None, insistir=True):
     while True:
         req = urllib.request.Request(
             API + path,
@@ -110,6 +110,8 @@ def request(method, path, token, data=None):
                 return json.loads(body) if body else None
         except urllib.error.HTTPError as e:
             if e.code == 429:
+                if not insistir:
+                    raise DiscordError("O Discord pediu calma, então parei por aqui.")
                 try:
                     wait = float(json.loads(e.read()).get("retry_after", 5))
                 except Exception:
@@ -138,7 +140,7 @@ def yield_wait(seconds):
 
 # ---------- worker ----------
 # ---------- versão e atualização automática ----------
-APP_VERSION = "2.4.5"
+APP_VERSION = "2.4.6"
 # onde ficam as versões novas (repositório público no GitHub). Vazio = não procura atualização.
 UPDATE_BASE = "https://raw.githubusercontent.com/Samufado/cl/main/"
 # de onde vem a versão nova, igual nos 3 apps (Mira, Otimizador, CL): o site, sem cache. O versao.json do GitHub
@@ -299,6 +301,91 @@ class Closer(threading.Thread):
             while time.time() < end and not self.stop_flag.is_set():
                 time.sleep(0.1)
         self.events.put(("close_done", {"done": done, "failed": failed, "stopped": self.stop_flag.is_set()}))
+# ---------- mandar mensagem repetida (ideia do Theus) ----------
+# Só pra amigo, uma pessoa por vez e pouca coisa: é brincadeira, não ferramenta de spam. Não aumentar.
+MANDAR_MAX = 10            # vezes por envio
+MANDAR_DIA = 30            # mensagens por dia, somando todo mundo
+MANDAR_ESPERA = 10 * 60    # segundos até poder mandar de novo pra mesma pessoa
+MANDAR_TEXTO = 200         # letras por mensagem
+
+
+class Mandados:
+    """Quanto já foi mandado hoje e quando foi a última vez pra cada pessoa (vale mesmo fechando o app)."""
+
+    @staticmethod
+    def _arquivo():
+        return os.path.join(APP_DIR, "mandadas.json")
+
+    @classmethod
+    def ler(cls):
+        try:
+            with open(cls._arquivo(), encoding="utf-8") as f:
+                d = json.load(f)
+            d = {"dia": str(d["dia"]), "n": int(d["n"]), "ultimo": {str(k): float(v) for k, v in d["ultimo"].items()}}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            d = {"dia": "", "n": 0, "ultimo": {}}
+        if d["dia"] != time.strftime("%Y-%m-%d"):
+            d["dia"], d["n"] = time.strftime("%Y-%m-%d"), 0
+        return d
+
+    @classmethod
+    def anotar(cls, pessoa):
+        d = cls.ler()
+        agora = time.time()
+        d["n"] += 1
+        d["ultimo"] = {k: v for k, v in d["ultimo"].items() if agora - v < MANDAR_ESPERA}
+        d["ultimo"][pessoa] = agora
+        os.makedirs(APP_DIR, exist_ok=True)
+        novo = cls._arquivo() + ".tmp"
+        with open(novo, "w", encoding="utf-8") as f:
+            json.dump(d, f)
+        os.replace(novo, cls._arquivo())
+
+    @classmethod
+    def impede(cls, pessoa, vezes):
+        """Por que não dá pra mandar agora ("" = pode)."""
+        d = cls.ler()
+        falta = MANDAR_ESPERA - (time.time() - d["ultimo"].get(pessoa, 0))
+        if falta > 0:
+            return f"Você acabou de mandar pra essa pessoa. Espere {int(falta // 60) + 1} min."
+        if d["n"] + vezes > MANDAR_DIA:
+            sobra = max(0, MANDAR_DIA - d["n"])
+            return f"O limite é de {MANDAR_DIA} mensagens por dia. Hoje ainda dá pra mandar {sobra}."
+        return ""
+
+
+class Mandador(threading.Thread):
+    """Manda a mesma mensagem algumas vezes pra um amigo. Qualquer erro para na hora, sem insistir."""
+
+    INTERVALO = (2.0, 4.0)
+
+    def __init__(self, token, pessoa, texto, vezes, events):
+        super().__init__(daemon=True)
+        self.token, self.pessoa, self.texto, self.events = token, pessoa, texto, events
+        self.vezes = max(1, min(int(vezes), MANDAR_MAX))
+        self.stop_flag = threading.Event()
+
+    def run(self):
+        import random
+        n, erro = 0, ""
+        try:
+            for i in range(self.vezes):
+                if i and self.stop_flag.wait(random.uniform(*self.INTERVALO)):
+                    break
+                if self.stop_flag.is_set():
+                    break
+                Mandados.anotar(self.pessoa["user"])      # antes de mandar: sem conseguir anotar, não manda
+                request("POST", f"/channels/{self.pessoa['id']}/messages", self.token,
+                        {"content": self.texto, "allowed_mentions": {"parse": []}}, insistir=False)
+                n += 1
+                self.events.put(("mandou", {"n": n}))
+        except DiscordError as e:
+            erro = str(e)
+        except Exception as e:
+            erro = f"Erro inesperado: {e}"
+        self.events.put(("mandar_fim", {"n": n, "erro": erro, "parou": self.stop_flag.is_set()}))
+
+
 DISCORD_EPOCH = 1420070400000  # ms; os IDs do Discord (snowflakes) carregam a data de criação
 
 
@@ -1893,6 +1980,9 @@ class App(tk.Tk):
                    "mode": "all", "lphase": "idle", "msg": None,
                    # modo em massa: mass liga, mkeep = servidores que ficam, bphase idle → confirmar → rodando
                    "mass": False, "mkeep": set(), "bphase": "idle", "bres": {}}
+        # aba Mandar: idle → confirmar → mandando → idle
+        self.md = {"amigos": None, "loading": False, "pessoa": None, "phase": "idle", "msg": None}
+        self.mandador = None
         self.batch = None          # fila de servidores pra limpar e sair (None = sem fila)
         self.batch_cur = None
         self.batch_total = 0
@@ -2088,6 +2178,7 @@ class App(tk.Tk):
         self._link(self.p_logout, self._logout, hover=RED)
         self.tabs = []
         for key, label in (("main", "Apagar"), ("dms", "DMs"), ("groups", "Grupos"), ("servers", "Servidores"),
+                           ("mandar", "Mandar"),
                            ("hist", "Histórico"), ("perfil", "Perfil")):
             tab = T(label, MUTED, F_LABEL, group=g)
             self._link(tab, lambda key=key: self.show(key))
@@ -2222,6 +2313,33 @@ class App(tk.Tk):
         self.sv_listc, self.sv_list, self.w_sv_list = self._text_box(g)
         self._row_tags(self.sv_list)
 
+        # ----- mandar mensagem repetida -----
+        g = "g_mandar"
+        self.md_title = T("Mandar a mesma mensagem", TEXT, F_LABEL, group=g)
+        self.md_refresh = T("Atualizar lista", MUTED, F_SMALL_B, "ne", group=g)
+        self._link(self.md_refresh, self._md_load)
+        self.md_hint = T(f"Só pra amigos, até {MANDAR_MAX} vezes seguidas e {MANDAR_DIA} mensagens por dia. É contra "
+                         "os Termos do Discord e pode dar ban: use só com quem topa a brincadeira.",
+                         FAINT, F_SMALL, wrap=True, group=g)
+        self.l_md_texto = T("Mensagem", TEXT, F_LABEL, group=g)
+        self.md_texto = Field(sky, placeholder="macaco")
+        self.w_md_texto = self._float(self.md_texto, g)
+        self.l_md_vezes = T("Vezes", TEXT, F_LABEL, group=g)
+        self.md_vezes = Field(sky, placeholder=f"1 a {MANDAR_MAX}")
+        self.w_md_vezes = self._float(self.md_vezes, g)
+        for campo in (self.md_texto, self.md_vezes):
+            campo.entry.bind("<KeyRelease>", lambda e: self._md_mudou())
+        self.md_btn = Button(sky, "Mandar", self._md_action)
+        self.md_cancel = Button(sky, "Cancelar", self._md_cancel, kind="ghost")
+        self.w_md_btn = self._float(self.md_btn, g)
+        self.w_md_cancel = self._float(self.md_cancel, g)
+        self.md_status = T("", MUTED, F_SMALL, wrap=True, group=g)
+        self.md_filter = Field(sky, placeholder="Buscar amigo")
+        self.w_md_filter = self._float(self.md_filter, g)
+        self.md_filter.entry.bind("<KeyRelease>", lambda e: self._render_md())
+        self.md_listc, self.md_list, self.w_md_list = self._text_box(g)
+        self._row_tags(self.md_list)
+
         # ----- histórico -----
         g = "g_hist"
         self.hl_title = T("Limpezas feitas", TEXT, F_LABEL, group=g)
@@ -2281,9 +2399,10 @@ class App(tk.Tk):
         self.screen = screen
         visible = {"consent": {"g_consent"}, "login": {"g_login"}, "main": {"g_app", "g_main"},
                    "hist": {"g_app", "g_hist"}, "pick": {"g_app", "g_pick"}, "dms": {"g_app", "g_close"},
-                   "groups": {"g_app", "g_close"}, "servers": {"g_app", "g_srv"}, "key": {"g_key"},
+                   "groups": {"g_app", "g_close"}, "servers": {"g_app", "g_srv"}, "mandar": {"g_app", "g_mandar"}, "key": {"g_key"},
                    "perfil": {"g_app", "g_perf"}}[screen]
-        for grp in ("g_consent", "g_login", "g_app", "g_main", "g_hist", "g_pick", "g_close", "g_srv", "g_key",
+        for grp in ("g_consent", "g_login", "g_app", "g_main", "g_hist", "g_pick", "g_close", "g_srv", "g_mandar",
+                    "g_key",
                     "g_perf"):
             self.sky.itemconfig(grp, state="normal" if grp in visible else "hidden")
         active = "main" if screen == "pick" else screen
@@ -2303,9 +2422,13 @@ class App(tk.Tk):
             if self.sv["guilds"] is None and not self.sv["loading"]:
                 self._srv_load()
             self._render_srv()
+        if screen == "mandar":
+            if self.md["amigos"] is None and not self.md["loading"]:
+                self._md_load()
+            self._render_md()
         self._relayout()
 
-    APP_SCREENS = ("main", "hist", "pick", "dms", "groups", "servers", "perfil")
+    APP_SCREENS = ("main", "hist", "pick", "dms", "groups", "servers", "mandar", "perfil")
 
     def _relayout(self):
         if self._layout_job is None:
@@ -2516,6 +2639,28 @@ class App(tk.Tk):
             win(self.w_sv_list, px + S(12), y, cw - S(24), list_bottom - y)
             panels.append((px, top, px + cw, list_bottom + S(12), S(16)))
 
+        elif self.screen == "mandar":
+            top = y
+            self.md_refresh.place(ix + iw, y + P + S(2))
+            y = self.md_title.place(ix, y + P) + S(4)
+            y = self.md_hint.place(ix, y, iw) + S(14)
+            vw = S(110)
+            self.l_md_vezes.place(ix + iw - vw, y)
+            y = self.l_md_texto.place(ix, y) + S(6)
+            win(self.w_md_texto, ix, y, iw - vw - S(12), S(46))
+            win(self.w_md_vezes, ix + iw - vw, y, vw, S(46))
+            y += S(46) + P
+            panels.append((px, top, px + cw, y, S(16)))
+            y = self._buttons(y + gap - S(4), self.w_md_btn, self.w_md_cancel, self.md["phase"] == "confirmar",
+                              W, px, cw, win) + gap - S(4)
+            top = y
+            y = self.md_status.place(ix, y + S(14), iw) + S(10)
+            win(self.w_md_filter, ix, y, iw, S(46))
+            y += S(46) + S(10)
+            list_bottom = max(y + S(80), bottom - S(12))
+            win(self.w_md_list, px + S(12), y, cw - S(24), list_bottom - y)
+            panels.append((px, top, px + cw, list_bottom + S(12), S(16)))
+
         elif self.screen == "pick":
             top = y
             self.pk_back.place(ix + iw, y + P + S(2))
@@ -2707,12 +2852,16 @@ class App(tk.Tk):
         if self.closer:
             self.show("dms" if self.closing_kind == 1 else "groups")
             return
+        if self.mandador:
+            self.show("mandar")
+            return
         if self.sv["lphase"] == "saindo" or self.batch is not None:
             self.show("servers")
             return
         for st in self.cst.values():
             st.update(phase="idle", items=[], keep=set(), result={}, msg=None)
         self.sv.update(guilds=None, loading=False, guild=None, chans=None, keep=set(), lphase="idle", msg=None)
+        self.md.update(amigos=None, loading=False, pessoa=None, phase="idle", msg=None)
         self.chosen = self.chosen_guild = None
         forget_token()
         self.session = None
@@ -2869,6 +3018,134 @@ class App(tk.Tk):
         chans.sort(key=lambda c: (cats.get(c.get("parent_id"), ""), c.get("position", 0)))
         self.pick_guild["channels"] = chans
         self._render_pick()
+
+    # ---------- aba Mandar ----------
+    def _md_load(self):
+        md = self.md
+        if md["loading"] or md["phase"] == "mandando":
+            return
+        md.update(loading=True, amigos=None, pessoa=None, phase="idle", msg=None)
+        self._render_md()
+        tok = self.session["token"]
+
+        def work():
+            try:
+                rel = request("GET", "/users/@me/relationships", tok)
+                amigos = {str(r["id"]) for r in rel if r.get("type") == 1}
+                dms = [c for c in request("GET", "/users/@me/channels", tok) if c.get("type") == 1]
+                self.events.put(("md_data", {"tok": tok, "amigos": amigos, "dms": dms}))
+            except DiscordError as e:
+                self.events.put(("md_data", {"tok": tok, "erro": str(e)}))
+            except Exception as e:
+                self.events.put(("md_data", {"tok": tok, "erro": f"Erro inesperado: {e}"}))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _md_data(self, d):
+        if not self.session or d["tok"] != self.session["token"]:
+            return                       # a conta trocou enquanto carregava
+        md = self.md
+        md["loading"], md["amigos"] = False, []
+        if d.get("erro"):
+            md["msg"] = (f"Não deu pra carregar: {d['erro']}", RED)
+        else:
+            lista = []
+            for c in d["dms"]:
+                r = (c.get("recipients") or [{}])[0]
+                if str(r.get("id")) in d["amigos"]:
+                    lista.append({"id": c["id"], "user": str(r["id"]), "arroba": r.get("username", "?"),
+                                  "nome": r.get("global_name") or r.get("username", "?"),
+                                  "ordem": int(c.get("last_message_id") or 0)})
+            md["amigos"] = sorted(lista, key=lambda a: -a["ordem"])
+        self._render_md()
+
+    def _md_mudou(self):
+        """Mudou texto, vezes ou pessoa: a confirmação de antes não vale mais."""
+        if self.md["phase"] == "confirmar":
+            self.md["phase"] = "idle"
+        if self.md["phase"] == "idle":
+            self.md["msg"] = None
+        self._render_md()
+
+    def _md_escolher(self, a):
+        if self.md["phase"] != "mandando":
+            self.md["pessoa"] = a
+            self._md_mudou()
+
+    def _md_cancel(self):
+        self._md_mudou()
+
+    def _md_pedido(self):
+        """(texto, vezes, erro)"""
+        texto, vezes = self.md_texto.get().strip(), self.md_vezes.get().strip()
+        if not self.md["pessoa"]:
+            return texto, 0, "Escolha um amigo na lista."
+        if not texto:
+            return texto, 0, "Escreva a mensagem."
+        if len(texto) > MANDAR_TEXTO:
+            return texto, 0, f"A mensagem pode ter até {MANDAR_TEXTO} letras."
+        if not re.fullmatch(r"[0-9]{1,3}", vezes) or not 1 <= int(vezes) <= MANDAR_MAX:
+            return texto, 0, f"Em Vezes, coloque um número de 1 a {MANDAR_MAX}."
+        if self.phase != "idle" or self.closer or self.batch is not None or self.sv["lphase"] == "saindo":
+            return texto, 0, "Espere a limpeza terminar antes de mandar."
+        return texto, int(vezes), Mandados.impede(self.md["pessoa"]["user"], int(vezes))
+
+    def _md_action(self):
+        md = self.md
+        if md["phase"] == "mandando":
+            self.mandador.stop_flag.set()
+            self.md_btn.set_label("Parando…", "danger", enabled=False)
+            return
+        texto, vezes, erro = self._md_pedido()
+        if erro:
+            md.update(phase="idle", msg=(erro, RED))
+        elif md["phase"] == "idle":
+            md.update(phase="confirmar", msg=(f"Mandar “{texto}” {self._plural(vezes, 'vez', 'vezes')} pra "
+                                              f"{md['pessoa']['nome']} (@{md['pessoa']['arroba']})?", YELLOW))
+        else:
+            md.update(phase="mandando", total=vezes, msg=(f"Mandando… 0 de {vezes}", ACCENT_HOVER))
+            self.mandador = Mandador(self.session["token"], md["pessoa"], texto, vezes, self.events)
+            self.mandador.start()
+        self._render_md()
+
+    def _md_mandou(self, d):
+        self.md["msg"] = (f"Mandando… {d['n']} de {self.md['total']}", ACCENT_HOVER)
+        self._render_md()
+
+    def _md_fim(self, d):
+        n = self._plural(d["n"], "mensagem mandada", "mensagens mandadas")
+        if d["erro"]:
+            msg = (f"{d['erro']} {n}.", RED)
+        elif d["parou"]:
+            msg = (f"Parado. {n}.", MUTED)
+        else:
+            msg = (f"Pronto! {n}.", GREEN)
+        self.mandador = None
+        self.md.update(phase="idle", msg=msg)
+        self._render_md()
+
+    def _render_md(self):
+        if self.screen != "mandar":
+            return
+        md = self.md
+        self.md_btn.set_label(*{"idle": ("Mandar", "primary"), "confirmar": ("Confirmar e mandar", "primary"),
+                                "mandando": ("Parar", "danger")}[md["phase"]])
+        t = self.md_list
+        y = self._rows_begin(t)
+        q = fold(self.md_filter.get().strip())
+        if md["amigos"] is None:
+            t.insert("end", "Carregando seus amigos…", "empty")
+        else:
+            lista = [a for a in md["amigos"] if not q or q in fold(a["nome"]) or q in fold(a["arroba"])]
+            for i, a in enumerate(lista):
+                on = md["pessoa"] is not None and md["pessoa"]["id"] == a["id"]
+                self._row(t, i, a["nome"], "Escolhido" if on else "", "keep", "@" + a["arroba"],
+                          on_click=lambda a=a: self._md_escolher(a))
+            if not lista:
+                t.insert("end", "Nenhum amigo com esse nome." if q else "Nenhum amigo com DM aberta.", "empty")
+        self._rows_end(t, y)
+        texto, cor = md["msg"] or ("Escolha o amigo na lista. Só aparecem os que têm DM aberta com você.", MUTED)
+        self.md_status.config(text=texto, fg=cor)
+        self._relayout()
 
     # ---------- abas DMs e Grupos ----------
     def _ckind(self):
@@ -3949,7 +4226,7 @@ class App(tk.Tk):
 
     def _can_restart(self):
         """Só reabre parado: nunca no meio de uma limpeza nem com o token digitado pela metade."""
-        if self._guardando or self.phase != "idle" or self.closer or self.sv["lphase"] == "saindo":
+        if self._guardando or self.phase != "idle" or self.closer or self.mandador or self.sv["lphase"] == "saindo":
             return False
         if self.screen == "login" and self.lg_token.get().strip():
             return False
@@ -4603,6 +4880,12 @@ class App(tk.Tk):
                     self._closed(d)
                 elif kind == "close_done":
                     self._close_done(d)
+                elif kind == "md_data":
+                    self._md_data(d)
+                elif kind == "mandou":
+                    self._md_mandou(d)
+                elif kind == "mandar_fim":
+                    self._md_fim(d)
                 elif kind == "pick_fail":
                     self._pick_message(f"Não deu pra carregar: {d['text']}")
         except queue.Empty:

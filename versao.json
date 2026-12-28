@@ -1,7 +1,7 @@
 {
-  "versao": "2.4.5",
-  "arquivo": "versoes/CL-2.4.5.pyw",
-  "sha256": "860bad7c94929c1d6e428e9e5ede8cb99d26cc39d5a357c27582803d2fff0ac3",
-  "novidades": "A key não some mais do PC: se o arquivo dela estragar, o CL recupera sozinho.",
+  "versao": "2.4.6",
+  "arquivo": "versoes/CL-2.4.6.pyw",
+  "sha256": "935ab409a0e91e5efa27c6d137b8029c35109017a069b9da1980aa20e4c722f3",
+  "novidades": "Aba nova \"Mandar\": manda a mesma mensagem até 10 vezes pra um amigo. Ideia do Theus.",
   "data": "2026-12-28"
 }
