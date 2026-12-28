@@ -140,7 +140,7 @@ def yield_wait(seconds):
 
 # ---------- worker ----------
 # ---------- versão e atualização automática ----------
-APP_VERSION = "2.4.7"
+APP_VERSION = "2.4.8"
 # onde ficam as versões novas (repositório público no GitHub). Vazio = não procura atualização.
 UPDATE_BASE = "https://raw.githubusercontent.com/Samufado/cl/main/"
 # de onde vem a versão nova, igual nos 3 apps (Mira, Otimizador, CL): o site, sem cache. O versao.json do GitHub
@@ -302,9 +302,9 @@ class Closer(threading.Thread):
                 time.sleep(0.1)
         self.events.put(("close_done", {"done": done, "failed": failed, "stopped": self.stop_flag.is_set()}))
 # ---------- mandar mensagem repetida (ideia do Theus) ----------
-# Só pra amigo, uma pessoa por vez e pouca coisa: é brincadeira, não ferramenta de spam. Não aumentar.
-MANDAR_MAX = 10            # vezes por envio
-MANDAR_DIA = 30            # mensagens por dia, somando todo mundo
+# Só pra amigo e uma pessoa por vez: é brincadeira, não ferramenta de spam. Era 10; o Samufado subiu pra 40 em 28/12/2026.
+MANDAR_MAX = 40            # vezes por envio
+MANDAR_DIA = 40            # mensagens por dia, somando todo mundo
 MANDAR_ESPERA = 10 * 60    # segundos até poder mandar de novo pra mesma pessoa
 MANDAR_TEXTO = 200         # letras por mensagem
 

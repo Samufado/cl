@@ -1,7 +1,7 @@
 {
-  "versao": "2.4.7",
-  "arquivo": "versoes/CL-2.4.7.pyw",
-  "sha256": "29125d863c0d6f4f61620e5296f5eb32ea8d121a0672b99607683a5f67c62cdb",
-  "novidades": "Ajuste no texto de exemplo da aba Mandar.",
+  "versao": "2.4.8",
+  "arquivo": "versoes/CL-2.4.8.pyw",
+  "sha256": "17d85a87a1967d623e5382249ea4bac5e61a79a8a3bc64091c6f10363797b4f2",
+  "novidades": "Aba Mandar: agora vai até 40 vezes (40 mensagens por dia no total).",
   "data": "2026-12-28"
 }
